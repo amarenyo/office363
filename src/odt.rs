@@ -55,6 +55,90 @@ pub fn build_configuration_xml(cfg: &InstallConfig) -> String {
     )
 }
 
+fn extract_tag_attr(tag_slice: &str, attr_name: &str) -> Option<String> {
+    let needle = format!("{}=\"", attr_name);
+    let start = tag_slice.find(&needle)? + needle.len();
+    let rest = &tag_slice[start..];
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+/// Parses an existing Office363 `configuration.xml` so updates keep the user's
+/// installed edition, language, update channel, and app exclusions.
+pub fn parse_configuration_xml(xml: &str, prefix_path: String) -> Option<InstallConfig> {
+    let mut cfg = InstallConfig::default_for_prefix(prefix_path);
+    let mut found_product = false;
+    let mut parsed_excludes = Vec::new();
+    let mut saw_product_block = false;
+
+    for raw_line in xml.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("<Add ") {
+            if let Some(ch) = extract_tag_attr(line, "Channel") {
+                cfg.channel = ch;
+            }
+        } else if line.starts_with("<Product ") {
+            if let Some(id) = extract_tag_attr(line, "ID") {
+                cfg.product_id = id;
+                found_product = true;
+                saw_product_block = true;
+            }
+        } else if line.starts_with("<Language ") {
+            if let Some(lang) = extract_tag_attr(line, "ID") {
+                cfg.language = lang;
+            }
+        } else if line.starts_with("<ExcludeApp ") {
+            if let Some(app_id) = extract_tag_attr(line, "ID") {
+                parsed_excludes.push(app_id);
+            }
+        }
+    }
+
+    if !found_product {
+        return None;
+    }
+    if saw_product_block {
+        cfg.excluded_apps = parsed_excludes;
+    }
+    Some(cfg)
+}
+
+/// Loads the saved installation configuration for an existing prefix, or falls back
+/// to safe defaults while guaranteeing no currently installed Office app is excluded.
+pub fn load_existing_install_config(prefix_path: &str) -> InstallConfig {
+    let compat_dir = PathBuf::from(prefix_path);
+    let xml_path = compat_dir.join("odt_work/configuration.xml");
+    let mut cfg = fs::read_to_string(&xml_path)
+        .ok()
+        .and_then(|xml| parse_configuration_xml(&xml, prefix_path.to_string()))
+        .unwrap_or_else(|| InstallConfig::default_for_prefix(prefix_path.to_string()));
+
+    // Never exclude any app currently present in the prefix during an update.
+    for installed in crate::desktop::scan_installed_apps(prefix_path.to_string()) {
+        cfg.excluded_apps
+            .retain(|ex| !ex.eq_ignore_ascii_case(&installed.id));
+    }
+    for (app_id, exe) in [("Access", "MSACCESS.EXE"), ("Publisher", "MSPUB.EXE")] {
+        let present = [
+            compat_dir.join("pfx/drive_c/Program Files/Microsoft Office/root/Office16"),
+            compat_dir.join("drive_c/Program Files/Microsoft Office/root/Office16"),
+        ]
+        .iter()
+        .any(|dir| dir.join(exe).exists());
+        if present {
+            cfg.excluded_apps
+                .retain(|ex| !ex.eq_ignore_ascii_case(app_id));
+        }
+    }
+
+    cfg
+}
+
 async fn resolve_odt_download_url(client: &reqwest::Client) -> Result<String, String> {
     let html = client
         .get(ODT_PAGE_URL)
@@ -196,5 +280,48 @@ mod tests {
         let xml = build_configuration_xml(&cfg);
         assert!(xml.contains("Product ID=\"O365HomePremRetail\""));
         assert!(xml.contains("OfficeClientEdition=\"64\""));
+    }
+
+    #[test]
+    fn parse_configuration_xml_preserves_edition_language_channel_and_excludes() {
+        let original = InstallConfig {
+            prefix_path: "/tmp/pfx".to_string(),
+            wine_arch: "win64".to_string(),
+            product_id: "O365BusinessRetail".to_string(),
+            channel: "MonthlyEnterprise".to_string(),
+            language: "de-DE".to_string(),
+            excluded_apps: vec!["Teams".to_string(), "OneDrive".to_string()],
+            winetricks_verbs: vec!["msxml6".to_string()],
+            apply_registry_fixes: true,
+            custom_odt_path: None,
+        };
+        let xml = build_configuration_xml(&original);
+        let parsed = parse_configuration_xml(&xml, "/tmp/pfx".to_string()).expect("parsed xml");
+        assert_eq!(parsed.product_id, "O365BusinessRetail");
+        assert_eq!(parsed.channel, "MonthlyEnterprise");
+        assert_eq!(parsed.language, "de-DE");
+        assert_eq!(parsed.excluded_apps, vec!["Teams", "OneDrive"]);
+    }
+
+    #[test]
+    fn load_existing_install_config_never_excludes_installed_apps() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "office363-odt-test-{}-{}",
+            std::process::id(),
+            nonce
+        ));
+        let office16 = dir.join("pfx/drive_c/Program Files/Microsoft Office/root/Office16");
+        fs::create_dir_all(&office16).unwrap();
+        fs::write(office16.join("WINWORD.EXE"), b"").unwrap();
+        fs::write(office16.join("MSACCESS.EXE"), b"").unwrap();
+
+        let cfg = load_existing_install_config(&dir.to_string_lossy());
+        assert!(!cfg.excluded_apps.iter().any(|x| x.eq_ignore_ascii_case("Word")));
+        assert!(!cfg.excluded_apps.iter().any(|x| x.eq_ignore_ascii_case("Access")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

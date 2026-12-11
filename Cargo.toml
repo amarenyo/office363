@@ -1,6 +1,6 @@
 [package]
 name = "office363"
-version = "0.2.0"
+version = "0.3.0"
 description = "Microsoft 365 Installer for Linux"
 authors = ["Office363"]
 edition = "2021"

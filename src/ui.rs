@@ -1,8 +1,8 @@
 use crate::desktop::{self, DetectedApp};
 use crate::events::InstallerEvent;
-use crate::odt::{InstallConfig, DEFAULT_EXCLUDED_APPS};
+use crate::odt::{load_existing_install_config, InstallConfig, DEFAULT_EXCLUDED_APPS};
 use crate::system_check::{check_system, SystemCheckResult};
-use crate::wine_installer::{request_cancel, run_installation, run_repair};
+use crate::wine_installer::{request_cancel, run_installation, run_repair, run_update};
 use futures_util::SinkExt;
 use iced::widget::{
     button, checkbox, column, container, pick_list, progress_bar, row, rule, scrollable, space,
@@ -39,6 +39,14 @@ enum Edition {
 
 impl Edition {
     const ALL: &'static [Edition] = &[Edition::Personal, Edition::Business, Edition::Enterprise];
+
+    fn from_product_id(id: &str) -> Self {
+        match id {
+            "O365BusinessRetail" => Edition::Business,
+            "O365ProPlusRetail" => Edition::Enterprise,
+            _ => Edition::Personal,
+        }
+    }
 
     fn product_id(self) -> &'static str {
         match self {
@@ -81,6 +89,16 @@ impl OfficeLanguage {
         OfficeLanguage::EsEs,
     ];
 
+    fn from_code(code: &str) -> Self {
+        match code {
+            "de-DE" => OfficeLanguage::DeDe,
+            "fr-FR" => OfficeLanguage::FrFr,
+            "it-IT" => OfficeLanguage::ItIt,
+            "es-ES" => OfficeLanguage::EsEs,
+            _ => OfficeLanguage::EnUs,
+        }
+    }
+
     fn code(self) -> &'static str {
         match self {
             OfficeLanguage::EnUs => "en-US",
@@ -117,6 +135,14 @@ impl UpdateChannel {
         UpdateChannel::MonthlyEnterprise,
         UpdateChannel::SemiAnnual,
     ];
+
+    fn from_id(id: &str) -> Self {
+        match id {
+            "MonthlyEnterprise" => UpdateChannel::MonthlyEnterprise,
+            "SemiAnnual" => UpdateChannel::SemiAnnual,
+            _ => UpdateChannel::Current,
+        }
+    }
 
     fn id(self) -> &'static str {
         match self {
@@ -161,6 +187,7 @@ enum Page {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobKind {
     Install,
+    Update,
     Repair,
 }
 
@@ -179,6 +206,7 @@ enum Message {
     BackHome,
     StartQuickInstall,
     StartAdvancedInstall,
+    StartUpdate,
     ConfirmUninstallAndInstall,
     DismissUninstallWarning,
     StartRepair,
@@ -239,17 +267,33 @@ impl App {
         let system = check_system();
         let default_prefix = system.default_prefix.clone();
         let detected_apps = desktop::scan_installed_apps(default_prefix.clone());
+        let (edition, language, channel, excluded_apps) = if !detected_apps.is_empty() {
+            let existing = load_existing_install_config(&default_prefix);
+            (
+                Edition::from_product_id(&existing.product_id),
+                OfficeLanguage::from_code(&existing.language),
+                UpdateChannel::from_id(&existing.channel),
+                existing.excluded_apps,
+            )
+        } else {
+            (
+                Edition::Personal,
+                OfficeLanguage::EnUs,
+                UpdateChannel::Current,
+                DEFAULT_EXCLUDED_APPS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            )
+        };
         let app = Self {
             page: Page::Home,
             system,
             detected_apps,
-            edition: Edition::Personal,
-            language: OfficeLanguage::EnUs,
-            channel: UpdateChannel::Current,
-            excluded_apps: DEFAULT_EXCLUDED_APPS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            edition,
+            language,
+            channel,
+            excluded_apps,
             prefix_path: default_prefix,
             custom_odt_path: String::new(),
             job_kind: JobKind::Install,
@@ -424,6 +468,114 @@ impl App {
         ))
     }
 
+    fn begin_update(
+        &mut self,
+        prefix_path: String,
+        custom_odt_path: Option<String>,
+    ) -> Task<Message> {
+        if self.running {
+            return Task::none();
+        }
+        if !self.system.ready {
+            self.system = check_system();
+            if !self.system.ready {
+                return Task::none();
+            }
+        }
+        self.pending_uninstall_apps.clear();
+        self.pending_install_config = None;
+        self.notice = None;
+        self.page = Page::Installing;
+        self.job_kind = JobKind::Update;
+        self.running = true;
+        self.cancelling = false;
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        self.progress_percent = 4;
+        self.progress_text = "Starting update...".to_string();
+        self.error_message = None;
+        self.show_details = false;
+        self.logs.clear();
+        self.active_prefix = Some(prefix_path.clone());
+
+        let cancelled = self.cancelled.clone();
+        Task::stream(iced::stream::channel(
+            64,
+            move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let prefix_for_shortcuts = prefix_path.clone();
+                let mut worker = tokio::spawn(async move {
+                    let res =
+                        run_update(Some(tx.clone()), cancelled.clone(), prefix_path, custom_odt_path)
+                            .await;
+                    if res.is_ok() && !cancelled.load(Ordering::Relaxed) {
+                        let _ = tx.send(InstallerEvent::Progress {
+                            step: "Updating app shortcuts...".to_string(),
+                            percent: 98,
+                        });
+                        match desktop::update_matching_desktop_entries(prefix_for_shortcuts.clone())
+                        {
+                            Ok((0, 0)) => {
+                                if let Err(err) =
+                                    desktop::create_desktop_entries(prefix_for_shortcuts)
+                                {
+                                    let _ = tx.send(InstallerEvent::Log(format!(
+                                        ">>> Desktop shortcut warning: {}",
+                                        err
+                                    )));
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx.send(InstallerEvent::Log(format!(
+                                    ">>> Shortcut update warning: {}",
+                                    err
+                                )));
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    res
+                });
+
+                let final_res = loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut worker => {
+                            break match res {
+                                Ok(r) => r,
+                                Err(err) => Err(format!("Update task failed: {}", err)),
+                            };
+                        }
+                        maybe_ev = rx.recv() => {
+                            if let Some(ev) = maybe_ev {
+                                let msg = match ev {
+                                    InstallerEvent::Log(line) => Message::Worker(WorkerUpdate::Log(line)),
+                                    InstallerEvent::Progress { step, percent } => {
+                                        Message::Worker(WorkerUpdate::Progress { step, percent })
+                                    }
+                                };
+                                let _ = output.send(msg).await;
+                            }
+                        }
+                    }
+                };
+
+                while let Ok(ev) = rx.try_recv() {
+                    let msg = match ev {
+                        InstallerEvent::Log(line) => Message::Worker(WorkerUpdate::Log(line)),
+                        InstallerEvent::Progress { step, percent } => {
+                            Message::Worker(WorkerUpdate::Progress { step, percent })
+                        }
+                    };
+                    let _ = output.send(msg).await;
+                }
+
+                let _ = output
+                    .send(Message::Worker(WorkerUpdate::Finished(final_res)))
+                    .await;
+            },
+        ))
+    }
+
     fn begin_repair(&mut self, prefix_path: String, product_id: String) -> Task<Message> {
         if self.running {
             return Task::none();
@@ -562,6 +714,18 @@ impl App {
                 let config = self.build_advanced_config();
                 return self.begin_install(config, false);
             }
+            Message::StartUpdate => {
+                let (prefix, custom_odt) = if self.page == Page::Advanced {
+                    let odt = Self::expand_tilde(&self.custom_odt_path);
+                    (
+                        self.effective_prefix(),
+                        if odt.is_empty() { None } else { Some(odt) },
+                    )
+                } else {
+                    (self.system.default_prefix.clone(), None)
+                };
+                return self.begin_update(prefix, custom_odt);
+            }
             Message::ConfirmUninstallAndInstall => {
                 if let Some(config) = self.pending_install_config.take() {
                     return self.begin_install(config, true);
@@ -613,6 +777,7 @@ impl App {
                                 self.progress_percent = 100;
                                 self.progress_text = match self.job_kind {
                                     JobKind::Install => "Installation complete".to_string(),
+                                    JobKind::Update => "Update complete".to_string(),
                                     JobKind::Repair => "Repair complete".to_string(),
                                 };
                                 self.done_from_job = true;
@@ -636,6 +801,15 @@ impl App {
                         .clone()
                         .unwrap_or_else(|| self.build_quick_config());
                     return self.begin_install(config, true);
+                }
+                JobKind::Update => {
+                    let prefix = self
+                        .active_prefix
+                        .clone()
+                        .unwrap_or_else(|| self.system.default_prefix.clone());
+                    let odt = Self::expand_tilde(&self.custom_odt_path);
+                    let custom_odt = if odt.is_empty() { None } else { Some(odt) };
+                    return self.begin_update(prefix, custom_odt);
                 }
                 JobKind::Repair => {
                     let prefix = self
@@ -762,17 +936,31 @@ impl App {
     }
 
     fn view_home(&self) -> Element<'_, Message> {
+        let is_installed = !self.detected_apps.is_empty();
+
+        let subtitle = if is_installed {
+            text("Microsoft 365 installed").size(15).color(SUCCESS)
+        } else {
+            text("Microsoft 365").size(15).color(TEXT_MUTED)
+        };
+
+        let apps_summary = if is_installed {
+            self.detected_apps
+                .iter()
+                .map(|a| a.name.strip_prefix("Microsoft ").unwrap_or(&a.name))
+                .collect::<Vec<_>>()
+                .join("  ·  ")
+        } else {
+            "Word  ·  Excel  ·  PowerPoint  ·  Outlook  ·  OneNote".to_string()
+        };
+
         let mut body = column![
             text("Office363").size(30).color(TEXT_PRIMARY),
-            text("Microsoft 365 Personal").size(15).color(TEXT_MUTED),
+            subtitle,
             space::vertical().height(6),
-            container(
-                text("Word  ·  Excel  ·  PowerPoint  ·  Outlook  ·  OneNote")
-                    .size(13)
-                    .color(TEXT_MUTED),
-            )
-            .padding([8, 14])
-            .style(pill_style),
+            container(text(apps_summary).size(13).color(TEXT_MUTED))
+                .padding([8, 14])
+                .style(pill_style),
         ]
         .spacing(6)
         .align_x(Alignment::Center);
@@ -789,8 +977,14 @@ impl App {
                 .push(self.view_uninstall_confirm());
         }
 
-        let quick_btn = button(
-            container(text("Quick Install").size(15))
+        let (primary_label, primary_msg) = if is_installed {
+            ("Update", Message::StartUpdate)
+        } else {
+            ("Quick Install", Message::StartQuickInstall)
+        };
+
+        let primary_btn = button(
+            container(text(primary_label).size(15))
                 .width(Length::Fill)
                 .center_x(Length::Fill),
         )
@@ -798,28 +992,18 @@ impl App {
         .padding([13, 20])
         .style(primary_button_style);
 
-        let quick_btn = if self.system.ready {
-            quick_btn.on_press(Message::StartQuickInstall)
+        let primary_btn = if self.system.ready {
+            primary_btn.on_press(primary_msg)
         } else {
-            quick_btn
+            primary_btn
         };
 
-        let mut secondary_row = row![button(
-            container(text("Advanced").size(14))
-                .width(Length::Fill)
-                .center_x(Length::Fill),
-        )
-        .width(Length::Fill)
-        .padding([10, 16])
-        .on_press(Message::OpenAdvanced)
-        .style(secondary_button_style),]
-        .spacing(10)
-        .width(Length::Fill);
+        let mut secondary_row = row![].spacing(10).width(Length::Fill);
 
-        if !self.detected_apps.is_empty() {
+        if is_installed {
             secondary_row = secondary_row.push(
                 button(
-                    container(text("Installed Apps").size(14))
+                    container(text("Open Apps").size(14))
                         .width(Length::Fill)
                         .center_x(Length::Fill),
                 )
@@ -830,9 +1014,21 @@ impl App {
             );
         }
 
+        secondary_row = secondary_row.push(
+            button(
+                container(text("Advanced").size(14))
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([10, 16])
+            .on_press(Message::OpenAdvanced)
+            .style(secondary_button_style),
+        );
+
         body = body
             .push(space::vertical().height(20))
-            .push(quick_btn)
+            .push(primary_btn)
             .push(space::vertical().height(4))
             .push(secondary_row);
 
@@ -933,6 +1129,15 @@ impl App {
         ]
         .spacing(10);
 
+        let update_btn = button(text("Update").size(13))
+            .padding([7, 12])
+            .style(secondary_button_style);
+        let update_btn = if self.system.ready {
+            update_btn.on_press(Message::StartUpdate)
+        } else {
+            update_btn
+        };
+
         let repair_btn = button(text("Repair").size(13))
             .padding([7, 12])
             .style(secondary_button_style);
@@ -945,6 +1150,7 @@ impl App {
         let maintenance = column![
             text("Tools").size(13).color(TEXT_MUTED),
             row![
+                update_btn,
                 repair_btn,
                 button(text("Shortcuts").size(13))
                     .padding([7, 12])
@@ -1028,6 +1234,7 @@ impl App {
     fn view_installing(&self) -> Element<'_, Message> {
         let heading = match self.job_kind {
             JobKind::Install => "Installing Microsoft 365",
+            JobKind::Update => "Updating Microsoft 365",
             JobKind::Repair => "Repairing Microsoft 365",
         };
 
@@ -1131,6 +1338,7 @@ impl App {
         let title = if self.done_from_job {
             match self.job_kind {
                 JobKind::Install => "Microsoft 365 is ready",
+                JobKind::Update => "Microsoft 365 is up to date",
                 JobKind::Repair => "Repair complete",
             }
         } else {

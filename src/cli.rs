@@ -3,7 +3,7 @@ use crate::odt::{
     InstallConfig, DEFAULT_CHANNEL, DEFAULT_EXCLUDED_APPS, DEFAULT_LANGUAGE, DEFAULT_PRODUCT_ID,
 };
 use crate::system_check::check_system;
-use crate::wine_installer::{run_installation, run_repair};
+use crate::wine_installer::{run_installation, run_repair, run_update};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ Usage:
   office363 --version               Show the application version
   office363 --check                 Check system dependencies
   office363 --install [OPTIONS]     Install Microsoft 365 from the terminal
+  office363 --update [--prefix PATH] Update an existing Microsoft 365 installation
   office363 --repair [--prefix PATH] Update shims, fonts, OneNote fixes and registry
   office363 --create-launchers      Create .desktop launchers for installed applications
 
@@ -69,6 +70,7 @@ pub fn maybe_run_cli() -> Option<i32> {
 
     let mut do_check = false;
     let mut do_install = false;
+    let mut do_update = false;
     let mut do_repair = false;
     let mut do_launchers = false;
     let mut allow_uninstall = false;
@@ -78,6 +80,7 @@ pub fn maybe_run_cli() -> Option<i32> {
         match args[i].as_str() {
             "--check" => do_check = true,
             "--install" => do_install = true,
+            "--update" => do_update = true,
             "--repair" => do_repair = true,
             "--create-launchers" => do_launchers = true,
             "--prefix" if i + 1 < args.len() => {
@@ -118,7 +121,7 @@ pub fn maybe_run_cli() -> Option<i32> {
         i += 1;
     }
 
-    if !do_check && !do_install && !do_repair && !do_launchers {
+    if !do_check && !do_install && !do_update && !do_repair && !do_launchers {
         return None;
     }
 
@@ -176,6 +179,46 @@ pub fn maybe_run_cli() -> Option<i32> {
                 println!(">>> {}", msg);
                 match create_desktop_entries(prefix.clone()) {
                     Ok(n) => println!(">>> {} desktop launchers created.", n),
+                    Err(e) => eprintln!(">>> Desktop launcher warning: {}", e),
+                }
+            }
+            Err(e) => {
+                eprintln!("[ERROR] {}", e);
+                return Some(1);
+            }
+        }
+    } else if do_update {
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("Tokio runtime error: {}", e);
+                return Some(1);
+            }
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        match rt.block_on(run_update(None, cancelled, prefix.clone(), custom_odt)) {
+            Ok(msg) => {
+                println!(">>> {}", msg);
+                match crate::desktop::update_matching_desktop_entries(prefix.clone()) {
+                    Ok((0, 0)) => match create_desktop_entries(prefix) {
+                        Ok(n) => println!(">>> {} desktop launchers created.", n),
+                        Err(e) => eprintln!(">>> Desktop launcher warning: {}", e),
+                    },
+                    Ok((0, skipped)) => {
+                        println!(
+                            ">>> {} existing desktop launchers point to another prefix and were left unchanged (use --create-launchers to repoint them).",
+                            skipped
+                        );
+                    }
+                    Ok((updated, skipped)) => {
+                        println!(">>> {} desktop launchers updated.", updated);
+                        if skipped > 0 {
+                            println!(
+                                ">>> {} desktop launchers pointing to another prefix were left unchanged.",
+                                skipped
+                            );
+                        }
+                    }
                     Err(e) => eprintln!(">>> Desktop launcher warning: {}", e),
                 }
             }

@@ -793,6 +793,203 @@ pub async fn run_repair(
     Ok("Repair complete.".to_string())
 }
 
+/// Updates an existing Microsoft 365 installation in-place using the preserved
+/// edition, language, update channel, and installed apps, then refreshes all
+/// Office363 shims, fonts, registry keys, and proofing registrations.
+pub async fn run_update(
+    sink: Option<EventSink>,
+    cancelled: Arc<AtomicBool>,
+    prefix_path: String,
+    custom_odt_path: Option<String>,
+) -> Result<String, String> {
+    let sink_ref = sink.as_ref();
+    check_cancelled(&cancelled)?;
+
+    let compat_dir = PathBuf::from(&prefix_path);
+    let pfx_dir = compat_dir.join("pfx");
+    if !pfx_dir.exists() || crate::desktop::scan_installed_apps(prefix_path.clone()).is_empty() {
+        return Err("No Microsoft 365 installation found to update.".to_string());
+    }
+
+    let mut config = crate::odt::load_existing_install_config(&prefix_path);
+    config.custom_odt_path = custom_odt_path;
+
+    emit_progress(sink_ref, "Preparing update...", 8);
+    let runner = ensure_runner(sink_ref, &cancelled).await?;
+    check_cancelled(&cancelled)?;
+    let umu_str = runner.umu_run.to_string_lossy().to_string();
+    let proton_str = runner.proton_dir.to_string_lossy().to_string();
+
+    let work_dir = compat_dir.join("odt_work");
+    fs::create_dir_all(&work_dir).map_err(|e| format!("Work directory error: {}", e))?;
+    let compat_str = compat_dir.to_string_lossy().to_string();
+    let run_envs = [
+        ("WINEPREFIX", compat_str.as_str()),
+        ("PROTONPATH", proton_str.as_str()),
+        ("PROTON_USE_XALIA", "0"),
+        ("PROTON_VERB", "run"),
+    ];
+    let odt_envs = [
+        ("WINEPREFIX", compat_str.as_str()),
+        ("PROTONPATH", proton_str.as_str()),
+        ("PROTON_USE_XALIA", "0"),
+    ];
+
+    emit_progress(sink_ref, "Checking for updates...", 18);
+    let setup_exe =
+        prepare_odt_setup(&work_dir, config.custom_odt_path.as_deref(), &cancelled).await?;
+    check_cancelled(&cancelled)?;
+    emit_log(sink_ref, format!(">>> ODT ready for update: {}", setup_exe.display()));
+
+    let xml_path = work_dir.join("configuration.xml");
+    let xml_content = build_configuration_xml(&config);
+    fs::write(&xml_path, &xml_content).map_err(|e| format!("XML write error: {}", e))?;
+    emit_log(
+        sink_ref,
+        format!(
+            ">>> Preserved update configuration: product={}, channel={}, lang={}",
+            config.product_id, config.channel, config.language
+        ),
+    );
+
+    emit_progress(sink_ref, "Updating system components...", 28);
+    kill_proton_wineserver(&runner.proton_dir, &pfx_dir).await;
+    check_cancelled(&cancelled)?;
+    install_shims(sink_ref, &pfx_dir, &runner.proton_ole32)?;
+    let has_d2d1_fix = install_d2d1_fix(sink_ref, &pfx_dir);
+    install_selawik_fonts(sink_ref, &pfx_dir, &work_dir).await;
+    check_cancelled(&cancelled)?;
+
+    emit_log(
+        sink_ref,
+        ">>> Updating verified 64-bit WWSAPI and XmlLite for OneNote/SharePoint...",
+    );
+    crate::webservices::install_with_cancel(&pfx_dir, &work_dir, &cancelled).await?;
+    check_cancelled(&cancelled)?;
+
+    emit_progress(sink_ref, "Applying compatibility settings...", 42);
+    let reg_content = build_office_fixes_reg(&config.product_id, has_d2d1_fix);
+    let reg_path = work_dir.join("office_fixes.reg");
+    fs::write(&reg_path, reg_content).map_err(|e| format!("Registry file error: {}", e))?;
+    let reg_str = reg_path.to_string_lossy().to_string();
+    run_streamed(
+        sink_ref,
+        &cancelled,
+        &umu_str,
+        &["regedit", "/S", &reg_str],
+        &run_envs,
+        None,
+    )
+    .await?;
+    check_cancelled(&cancelled)?;
+
+    emit_progress(sink_ref, "Updating Microsoft 365...", 50);
+    emit_log(
+        sink_ref,
+        ">>> Running Office Deployment Tool update through umu-run and GE-Proton11-12...",
+    );
+
+    let setup_dir = setup_exe.parent().unwrap_or(&work_dir);
+    if setup_dir != work_dir {
+        let _ = fs::copy(&xml_path, setup_dir.join("configuration.xml"));
+    }
+
+    let monitor_stop = Arc::new(AtomicBool::new(false));
+    let monitor_stop_bg = monitor_stop.clone();
+    let monitor_sink = sink.clone();
+    let office_dir = pfx_dir.join("drive_c/Program Files/Microsoft Office");
+    let c2r_dir = pfx_dir.join("drive_c/Program Files/Common Files/Microsoft Shared/ClickToRun");
+    let monitor_proton = runner.proton_dir.clone();
+    let monitor_pfx = pfx_dir.clone();
+    let monitor_task = tokio::spawn(async move {
+        let initial_mb = (dir_size_bytes(&office_dir) + dir_size_bytes(&c2r_dir)) / (1024 * 1024);
+        let mut last_mb = initial_mb;
+        let mut saw_setup = false;
+        let mut gone_ticks: u8 = 0;
+        let mut ticks: u8 = 0;
+        while !monitor_stop_bg.load(Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            if monitor_stop_bg.load(Ordering::Relaxed) {
+                break;
+            }
+            ticks = ticks.saturating_add(1);
+            let mb = (dir_size_bytes(&office_dir) + dir_size_bytes(&c2r_dir)) / (1024 * 1024);
+            if mb != last_mb {
+                last_mb = mb;
+                let pct = (55 + (ticks.min(33))).min(88);
+                emit_progress(monitor_sink.as_ref(), "Updating Microsoft 365...", pct);
+                emit_log(
+                    monitor_sink.as_ref(),
+                    format!(">>> Click-to-Run update activity: {} MB on disk", mb),
+                );
+            } else if ticks <= 35 && ticks.is_multiple_of(3) {
+                let pct = (50 + ticks).min(85);
+                emit_progress(monitor_sink.as_ref(), "Updating Microsoft 365...", pct);
+            }
+            if is_odt_setup_running() {
+                saw_setup = true;
+                gone_ticks = 0;
+            } else if saw_setup {
+                gone_ticks += 1;
+                if gone_ticks >= 3 {
+                    emit_log(
+                        monitor_sink.as_ref(),
+                        ">>> ODT update finished; stopping the Click-to-Run background service...",
+                    );
+                    kill_proton_wineserver(&monitor_proton, &monitor_pfx).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let setup_str = setup_exe.to_string_lossy().to_string();
+    let setup_res = run_streamed(
+        sink_ref,
+        &cancelled,
+        &umu_str,
+        &[&setup_str, "/configure", "configuration.xml"],
+        &odt_envs,
+        Some(setup_dir),
+    )
+    .await;
+
+    monitor_stop.store(true, Ordering::Relaxed);
+    let _ = monitor_task.await;
+    setup_res?;
+    check_cancelled(&cancelled)?;
+
+    emit_progress(sink_ref, "Finishing update...", 92);
+    kill_proton_wineserver(&runner.proton_dir, &pfx_dir).await;
+    check_cancelled(&cancelled)?;
+    apply_post_install_fixes(sink_ref, &pfx_dir);
+    install_shims(sink_ref, &pfx_dir, &runner.proton_ole32)?;
+    register_click_to_run_msi(sink_ref, &cancelled, &umu_str, &run_envs, &compat_dir, &work_dir)
+        .await;
+    check_cancelled(&cancelled)?;
+
+    let webview2_dir = pfx_dir.join("drive_c/Program Files (x86)/Microsoft/EdgeWebView");
+    if !webview2_dir.exists() {
+        emit_progress(sink_ref, "Setting up account sign-in...", 95);
+        let _ = run_streamed(
+            sink_ref,
+            &cancelled,
+            &umu_str,
+            &["winetricks", "-q", "webview2"],
+            &run_envs,
+            None,
+        )
+        .await;
+        check_cancelled(&cancelled)?;
+    }
+
+    if sink.is_none() {
+        emit_progress(sink_ref, "Update complete", 100);
+    }
+    emit_log(sink_ref, ">>> Update complete.");
+    Ok("Update complete.".to_string())
+}
+
 pub async fn run_installation(
     sink: Option<EventSink>,
     cancelled: Arc<AtomicBool>,
@@ -1006,7 +1203,26 @@ pub async fn run_installation(
 
 #[cfg(test)]
 mod tests {
-    use super::build_office_fixes_reg;
+    use super::{build_office_fixes_reg, run_update};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn run_update_errors_cleanly_when_no_installation_exists() {
+        let missing = std::env::temp_dir().join(format!(
+            "office363-missing-update-{}",
+            std::process::id()
+        ));
+        let err = run_update(
+            None,
+            Arc::new(AtomicBool::new(false)),
+            missing.to_string_lossy().to_string(),
+            None,
+        )
+        .await
+        .expect_err("expected missing installation error");
+        assert!(err.contains("No Microsoft 365 installation found"));
+    }
 
     #[test]
     fn office_fixes_reg_contains_compatibility_fixes() {

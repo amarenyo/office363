@@ -18,9 +18,9 @@ Local machine paths, VM addresses, VM login details and account-specific SharePo
 
 - Entry point and module wiring: `src/main.rs`, `src/lib.rs`, `src/events.rs`.
 - Native GUI (`iced 0.14`, `tiny-skia` software renderer): `src/ui.rs`.
-  - Default flow: Home page (`Quick Install` for Personal / Family `O365HomePremRetail`, plus `Advanced` button) -> Progress page (auto-creates shortcuts on completion) -> Done / Installed Apps page.
-  - Deeper configuration (edition, language, channel, app toggles, custom install folder, local ODT, Wine/repair tools) lives strictly inside the `Advanced` page.
-- CLI: `src/cli.rs` (defaults to `O365HomePremRetail`, accepts `--product O365BusinessRetail | O365ProPlusRetail`).
+  - Default flow: Home page (`Quick Install` using Personal / Family `O365HomePremRetail` silently by default, or automatically `Update` + `Open Apps` when an existing installation is detected, plus `Advanced` button) -> Progress page (auto-creates/updates shortcuts on completion) -> Done / Installed Apps page.
+  - Deeper configuration (edition, language, channel, app toggles, custom install folder, local ODT, update/repair/Wine tools) lives strictly inside the `Advanced` page.
+- CLI: `src/cli.rs` (supports `--install`, `--update`, `--repair`, `--create-launchers`, `--check`; defaults to `O365HomePremRetail`, accepts `--product O365BusinessRetail | O365ProPlusRetail`).
 - Managed runner downloads and child environment cleanup: `src/runner.rs`.
 - ODT configuration and extraction: `src/odt.rs`.
 - Installation, repair, registry and VFS fixes: `src/wine_installer.rs`.

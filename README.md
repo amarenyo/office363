@@ -25,9 +25,10 @@ Known limitations:
 ## Features
 
 - Simple end-user native GUI (`iced` with `tiny-skia` software rendering, no WebKitGTK or GPU driver required):
-  - **Quick Install:** One-click installation of **Microsoft 365 Personal / Family** (Word, Excel, PowerPoint, Outlook and OneNote) with automatic desktop shortcut creation.
+  - **Quick Install:** One-click installation of Microsoft 365 (defaults to Personal / Family with Word, Excel, PowerPoint, Outlook and OneNote) with automatic desktop shortcut creation.
+  - **Automatic Update Detection:** When Microsoft 365 is already installed, the start screen automatically switches to **Update** (updating Office in-place and refreshing shims, fonts, registry fixes and shortcuts while preserving your edition, language, apps and account) plus **Open Apps**.
   - **Advanced:** Optional customization for edition (Personal / Family, Business, Enterprise), language, update channel, app selection, install folder, local setup file and maintenance tools.
-- CLI installation, repair and launcher commands.
+- CLI installation, update, repair and launcher commands.
 - Automatic downloads of umu-launcher, GE-Proton and ODT.
 - Embedded x64 compatibility shims, registry fixes, Selawik fonts and WebView2 setup.
 - OneNote/SharePoint compatibility dependencies downloaded from Microsoft and verified with pinned SHA-256 hashes.
@@ -69,6 +70,7 @@ The compiled executable is `target/release/office363`:
 ./target/release/office363 --help
 ./target/release/office363 --check
 ./target/release/office363 --install --lang en-US
+./target/release/office363 --update
 ./target/release/office363 --repair
 ./target/release/office363 --create-launchers
 ```
