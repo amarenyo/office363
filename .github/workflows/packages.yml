@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-    paths-ignore: ['**/*.md', 'LICENSE', '.github/**', 'scripts/**', 'packaging/**']
+    paths-ignore: ['**/*.md', 'LICENSE']
   pull_request:
-    paths-ignore: ['**/*.md', 'LICENSE', '.github/**', 'scripts/**', 'packaging/**']
+    paths-ignore: ['**/*.md', 'LICENSE']
   workflow_dispatch:
 
 permissions:
@@ -33,17 +33,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
       - name: Check the central version and tag
         id: version
         run: |
-          version=$(node scripts/version.mjs --check)
+          version=$(python3 scripts/version.py --check)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
-      - name: Test version synchronization and release asset validation
-        run: npm run test:release
+      - name: Test version synchronization, MSI registration and release validation
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - name: Refuse existing releases and conflicting tags before building
         if: env.PACKAGE_BUILD == 'true'
         env:
@@ -59,64 +56,55 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: npm
       - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            src-tauri/target
-          key: linux-ubuntu22-${{ env.PACKAGE_BUILD }}-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('package.json', 'src-tauri/src/**', 'src-tauri/Cargo.toml', 'src-tauri/build.rs', 'src-tauri/tauri.conf.json', 'src/**', 'index.html', 'shims/**') }}
+            target
+          key: linux-ubuntu22-${{ env.PACKAGE_BUILD }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('src/**', 'Cargo.toml', 'resources/**', 'assets/**', 'shims/**') }}
           restore-keys: |
-            linux-ubuntu22-${{ env.PACKAGE_BUILD }}-${{ hashFiles('src-tauri/Cargo.lock') }}-
-      - name: Install build dependencies
+            linux-ubuntu22-${{ env.PACKAGE_BUILD }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Install Rust toolchain and build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libwebkit2gtk-4.1-dev libssl-dev librsvg2-dev patchelf
+          sudo apt-get install -y build-essential
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - name: Install JavaScript dependencies
-        run: npm ci
-      - name: Check source on branch pushes and pull requests
+      - name: Check and test Rust code on branch pushes and pull requests
         if: env.PACKAGE_BUILD != 'true'
         run: |
-          npm run build
-          cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
+          cargo test --locked
       - name: Install packaging and smoke-test tools
         if: env.PACKAGE_BUILD == 'true'
-        run: sudo apt-get install -y rpm squashfs-tools file desktop-file-utils xvfb xauth xdotool dbus-x11 python3 cabextract tar curl gcc-mingw-w64-x86-64
+        run: sudo apt-get install -y rpm squashfs-tools file desktop-file-utils xvfb xauth xdotool python3 cabextract tar curl gcc-mingw-w64-x86-64 libxkbcommon0 libxkbcommon-x11-0 libx11-6 libx11-xcb1 libxcursor1 libxi6 libwayland-client0
       - name: Build x64 shims from source
         if: env.PACKAGE_BUILD == 'true'
         run: |
           make -C shims/ole32 -B
           make -C shims/sppc -B
           make -C shims/inkobj -B
-          cp shims/inkobj/ms365ink.dll src-tauri/resources/ms365ink.dll
-          file src-tauri/resources/*.dll | tee /tmp/shim-types.txt
+          cp shims/inkobj/ms365ink.dll resources/ms365ink.dll
+          file resources/*.dll | tee /tmp/shim-types.txt
           test "$(grep -c 'PE32+.*x86-64' /tmp/shim-types.txt)" = 3
-      - name: Build AppImage, DEB and RPM once
-        if: env.PACKAGE_BUILD == 'true'
-        env:
-          NO_STRIP: 'true'
-        run: npm run tauri build -- --ci --bundles appimage,deb,rpm -- --locked
-      - name: Verify portable TLS and actual HTTPS dependency downloads
+      - name: Run unit tests and build release binary once
         if: env.PACKAGE_BUILD == 'true'
         run: |
-          if readelf -d src-tauri/target/release/office363 | grep -E 'Shared library: \[lib(ssl|crypto)\.so'; then
-            echo 'The installer must not require a distribution-specific OpenSSL ABI.' >&2
+          cargo test --locked
+          cargo build --release --locked
+      - name: Verify portable TLS, GUI dependencies and HTTPS downloads
+        if: env.PACKAGE_BUILD == 'true'
+        run: |
+          readelf -d target/release/office363
+          if readelf -d target/release/office363 | grep -E 'Shared library: \[lib(ssl|crypto|webkit2gtk|gtk-3)\.so'; then
+            echo 'The installer must not link against distribution-specific OpenSSL, GTK or WebKitGTK.' >&2
             exit 1
           fi
-          cargo test --release --locked --manifest-path src-tauri/Cargo.toml --lib download_and_verify_dependencies_without_overwriting_runner -- --ignored
-      - name: Check bundle metadata and checksums
+          cargo test --release --locked --lib download_and_verify_dependencies_without_overwriting_runner -- --ignored
+      - name: Build standalone AppImage, DEB and RPM packages
         if: env.PACKAGE_BUILD == 'true'
         run: |
-          mkdir artifacts
-          cp src-tauri/target/release/bundle/appimage/*.AppImage artifacts/
-          cp src-tauri/target/release/bundle/deb/*.deb artifacts/
-          cp src-tauri/target/release/bundle/rpm/*.rpm artifacts/
+          bash scripts/ci/build-packages.sh target/release/office363 artifacts deb,rpm,appimage
           test "$(find artifacts -maxdepth 1 -type f | wc -l)" = 3
           dpkg-deb --info artifacts/*.deb
           test "$(dpkg-deb -f artifacts/*.deb Architecture)" = amd64
@@ -130,8 +118,8 @@ jobs:
         run: |
           sudo apt-get install -y ./artifacts/*.deb
           bash scripts/ci/check-cli.sh /usr/bin/office363
-          desktop-file-validate /usr/share/applications/Office363.desktop
-          xvfb-run -a dbus-run-session -- bash scripts/ci/smoke-gui.sh /usr/bin/office363
+          desktop-file-validate /usr/share/applications/office363.desktop
+          xvfb-run -a bash scripts/ci/smoke-gui.sh /usr/bin/office363
       - name: Extract and smoke-test AppImage without FUSE
         if: env.PACKAGE_BUILD == 'true'
         run: |
@@ -141,7 +129,7 @@ jobs:
           cd "$work"
           "$image" --appimage-extract > /dev/null
           bash "$GITHUB_WORKSPACE/scripts/ci/check-cli.sh" "$work/squashfs-root/AppRun"
-          xvfb-run -a dbus-run-session -- bash "$GITHUB_WORKSPACE/scripts/ci/smoke-gui.sh" "$work/squashfs-root/AppRun"
+          xvfb-run -a bash "$GITHUB_WORKSPACE/scripts/ci/smoke-gui.sh" "$work/squashfs-root/AppRun"
       - uses: actions/upload-artifact@v7
         if: env.PACKAGE_BUILD == 'true'
         with:
@@ -189,10 +177,10 @@ jobs:
         shell: bash
         run: |
           (cd artifacts && sha256sum --check --ignore-missing SHA256SUMS)
-          dnf install -y --setopt=install_weak_deps=False --nogpgcheck artifacts/*.rpm xorg-x11-server-Xvfb xauth xdotool dbus-daemon desktop-file-utils mesa-dri-drivers
+          dnf install -y --setopt=install_weak_deps=False --nogpgcheck artifacts/*.rpm xorg-x11-server-Xvfb xauth xdotool desktop-file-utils
           bash scripts/ci/check-cli.sh /usr/bin/office363
-          desktop-file-validate /usr/share/applications/Office363.desktop
-          xvfb-run -a dbus-run-session -- bash scripts/ci/smoke-gui.sh /usr/bin/office363
+          desktop-file-validate /usr/share/applications/office363.desktop
+          xvfb-run -a bash scripts/ci/smoke-gui.sh /usr/bin/office363
 
   arch:
     name: Package and install Arch/CachyOS binary
@@ -203,7 +191,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install packaging and smoke-test dependencies
-        run: pacman -Syu --noconfirm --needed git python webkit2gtk-4.1 gtk3 cabextract tar curl hicolor-icon-theme xorg-server-xvfb xorg-xauth xdotool dbus desktop-file-utils
+        run: pacman -Syu --noconfirm --needed git python cabextract tar curl libxkbcommon libxkbcommon-x11 libx11 libxcursor libxi wayland hicolor-icon-theme xorg-server-xvfb xorg-xauth xdotool desktop-file-utils
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -226,8 +214,8 @@ jobs:
           pacman -Qip /home/builder/packages/*.pkg.tar.zst
           pacman -U --noconfirm /home/builder/packages/*.pkg.tar.zst
           bash scripts/ci/check-cli.sh /usr/bin/office363
-          desktop-file-validate /usr/share/applications/Office363.desktop
-          xvfb-run -a dbus-run-session -- bash scripts/ci/smoke-gui.sh /usr/bin/office363
+          desktop-file-validate /usr/share/applications/office363.desktop
+          xvfb-run -a bash scripts/ci/smoke-gui.sh /usr/bin/office363
           cd /home/builder/packages
           sha256sum ./*.pkg.tar.zst > SHA256SUMS
       - uses: actions/upload-artifact@v7
@@ -235,7 +223,6 @@ jobs:
           name: arch-cachyos-x86_64
           path: |
             /home/builder/packages/*.pkg.tar.zst
-            /home/builder/packages/PKGBUILD
             /home/builder/packages/SHA256SUMS
           if-no-files-found: error
           retention-days: 3

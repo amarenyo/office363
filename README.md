@@ -4,7 +4,7 @@
 
 An experimental Linux desktop installer for the original **64-bit Microsoft 365** applications, using **umu-launcher**, **GE-Proton** and Microsoft's **Office Deployment Tool (ODT)**.
 
-Office363 provides a Tauri desktop wizard and a command-line interface for installation, compatibility repairs and desktop launchers. Microsoft Office runs through Wine/Proton without a virtual machine.
+Office363 provides a lightweight native Rust (`iced`) desktop installer and a command-line interface for installation, compatibility repairs and desktop launchers. Microsoft Office runs through Wine/Proton without a virtual machine.
 
 ## Status
 
@@ -24,20 +24,21 @@ Known limitations:
 
 ## Features
 
-- Four-step wizard: system checks, configuration, installation logs and desktop integration.
-- CLI installation and repair commands.
-- Configurable Office edition, update channel, language and excluded applications.
+- Simple end-user native GUI (`iced` with `tiny-skia` software rendering, no WebKitGTK or GPU driver required):
+  - **Quick Install:** One-click installation of **Microsoft 365 Personal / Family** (Word, Excel, PowerPoint, Outlook and OneNote) with automatic desktop shortcut creation.
+  - **Advanced:** Optional customization for edition (Personal / Family, Business, Enterprise), language, update channel, app selection, install folder, local setup file and maintenance tools.
+- CLI installation, repair and launcher commands.
 - Automatic downloads of umu-launcher, GE-Proton and ODT.
 - Embedded x64 compatibility shims, registry fixes, Selawik fonts and WebView2 setup.
 - OneNote/SharePoint compatibility dependencies downloaded from Microsoft and verified with pinned SHA-256 hashes.
 - Desktop launchers for installed Word, Excel, PowerPoint, Outlook and OneNote applications.
-- Linux package targets: AppImage, RPM and DEB.
+- Direct single-file Linux packages: AppImage, DEB, RPM and Arch/CachyOS (`.pkg.tar.zst`) with `SHA256SUMS`.
 
-The interface and project documentation are in English. New installations default to `en-US`; German Office (`de-DE`) remains selectable.
+The interface and project documentation are in English. New installations default to Microsoft 365 Personal / Family (`O365HomePremRetail`) and `en-US`; German (`de-DE`), French (`fr-FR`), Italian (`it-IT`) and Spanish (`es-ES`) remain selectable.
 
 ## Requirements
 
-- An x86-64 Linux desktop with X11 or XWayland support.
+- An x86-64 Linux desktop with X11 or Wayland/XWayland support.
 - `python3`, `cabextract` and `tar`; `curl` and host `winetricks` are also checked.
 - Internet access and sufficient disk space for the runner, Office download and Wine prefix. The Office payload is several gigabytes.
 - Your own valid Microsoft 365 license and any account permissions required to access your documents.
@@ -48,40 +49,31 @@ Microsoft Office and Microsoft runtime DLLs are not bundled with this repository
 
 ## Build and run
 
-Install the GitHub CLI, Node.js/npm, Rust/Cargo and the Linux build dependencies for Tauri v2, including WebKitGTK 4.1 and GTK 3 development libraries.
+Install Rust/Cargo (`rustup`) and standard build tools (`build-essential` / `base-devel`). No Node.js, npm, WebKitGTK or GTK development packages are required.
 
 ```bash
 gh repo clone amarenyo/office363
 cd office363
-npm ci
-npm run tauri dev
+cargo run
 ```
 
-Build the frontend:
+Build the optimized release binary:
 
 ```bash
-npm run build
+cargo build --release --locked
 ```
 
-Build the application and Linux packages:
+The compiled executable is `target/release/office363`:
 
 ```bash
-NO_STRIP=true npm run tauri build
+./target/release/office363 --help
+./target/release/office363 --check
+./target/release/office363 --install --lang en-US
+./target/release/office363 --repair
+./target/release/office363 --create-launchers
 ```
 
-`NO_STRIP=true` was required for AppImage packaging on the Fedora test environment. Packages are generated under `src-tauri/target/release/bundle/`.
-
-The compiled CLI is `src-tauri/target/release/office363`:
-
-```bash
-./src-tauri/target/release/office363 --help
-./src-tauri/target/release/office363 --check
-./src-tauri/target/release/office363 --install --lang en-US
-./src-tauri/target/release/office363 --repair
-./src-tauri/target/release/office363 --create-launchers
-```
-
-Supported configuration flags include `--prefix`, `--odt`, `--lang`, `--product`, `--channel` and `--exclude`. Run `--help` for the available values. The GUI supports 64-bit installations; 32-bit installations are not a supported target.
+Supported configuration flags include `--prefix`, `--odt`, `--lang`, `--product`, `--channel`, `--exclude` and `--allow-uninstall`. Run `--help` for the available values. Only 64-bit installations are supported.
 
 Repair updates compatibility components in the selected prefix. Close Office before repairing; repair stops that prefix's Wine server. Back up important notebooks and documents before experimenting with compatibility changes.
 
@@ -112,76 +104,81 @@ hl.window_rule({ match = { class = office, title = "^$", float = true },
 hl.window_rule({ match = { class = office }, opaque = true })
 ```
 
-On scaled monitors XWayland scales Office up and it looks blurry. For sharp text set `xwayland:force_zero_scaling = true` and give Office the matching DPI (96 × monitor scale, e.g. 144 at 1.5) through `HKCU\Control Panel\Desktop\LogPixels`; Wine reads it when an app starts.
+On scaled monitors XWayland scales Office up and it looks blurry. For sharp text set `xwayland:force_zero_scaling = true` and give Office the matching DPI (96 x monitor scale, e.g. 144 at 1.5) through `HKCU\Control Panel\Desktop\LogPixels`; Wine reads it when an app starts.
 
 ## Versioning and releases
 
-`package.json` is the single version source. Use stable `MAJOR.MINOR.PATCH` versions (no `v` prefix or prerelease suffix). The GUI imports that version, Tauri reads it directly through `../package.json`, and the CLI reports it with `office363 --version`. Arch recipes, package filenames and GitHub release tags use the same value.
+`Cargo.toml` is the single version source. Use stable `MAJOR.MINOR.PATCH` versions (no `v` prefix or prerelease suffix). Both the binary (`office363 --version`) and all package filenames/release tags use the same value.
 
 To change the version, run:
 
 ```bash
-npm run version:set -- 0.2.0
-npm run version:check
+python3 scripts/version.py 0.3.0
+python3 scripts/version.py --check
 ```
 
-The first command updates `package.json` and the generated Cargo/npm manifest and lockfile copies together. Commit those files together. `npm run version:sync` regenerates the copies after a manual edit to `package.json`. CI rejects mismatches, and Cargo also checks its version against the central source during compilation. `npm version --no-git-tag-version` uses the same synchronization hook.
+The first command updates `Cargo.toml` and `Cargo.lock` together. Commit both files together. `python3 scripts/version.py --sync` syncs `Cargo.lock` after a manual edit to `Cargo.toml`. CI rejects mismatches.
 
 ## Automated packages
 
 [Linux package workflow](https://github.com/amarenyo/office363/actions/workflows/packages.yml)
 
-Full x86-64 package builds run **only on manual dispatch or version tags**. Relevant branch pushes and pull requests run cached frontend/Rust source checks; documentation-only changes skip the workflow. Cargo/npm caches and short artifact retention reduce repeated runner time and storage.
+Full x86-64 package builds run **only on manual dispatch or version tags**. Branch pushes and pull requests run cached Rust and Python checks; documentation-only changes skip the workflow.
 
-After committing and publishing the version change, start a package build and release with:
+After committing and pushing a version change, start a package build and release with:
 
 ```bash
 gh workflow run packages.yml --repo amarenyo/office363 --ref main
 ```
 
-The workflow creates `v<version>` on its exact tested commit and publishes a GitHub release **only after all package installation/startup checks pass**. An existing matching version tag can also trigger the workflow; CI rejects tags that disagree with `package.json`. Release publication uses `gh` with write access limited to the final job. Existing releases are never overwritten; bump the version before starting the next release. Conflicting tags and existing releases are detected before the expensive build starts.
+The workflow creates `v<version>` on its exact tested commit and publishes a GitHub release **only after all package installation and GUI startup checks pass**. An existing matching version tag can also trigger the workflow; CI rejects tags that disagree with `Cargo.toml`. Existing releases are never overwritten; bump the version before starting the next release.
 
-Package artifacts:
+Release assets (ready-to-use single files, no unpacking required):
 
-| Artifact | Build and installation checks |
+| Asset | Build and installation checks |
 | --- | --- |
-| AppImage | Built on Ubuntu 22.04, extracted without FUSE, CLI and visible GUI startup tested |
-| DEB | Installed with APT on Ubuntu 22.04, metadata, CLI and visible GUI startup tested |
-| RPM | Built on Ubuntu 22.04, installed with DNF in Fedora 45, CLI and visible GUI startup tested |
-| `.pkg.tar.zst` | Repackaged with `makepkg` from the tested DEB executable, installed on Arch with `pacman`, CLI and visible GUI startup tested |
+| `Office363_<version>_amd64.AppImage` | Built on Ubuntu 22.04, extracted without FUSE, CLI and visible GUI startup tested |
+| `Office363_<version>_amd64.deb` | Installed with APT on Ubuntu 22.04, metadata, CLI and visible GUI startup tested |
+| `Office363-<version>-1.x86_64.rpm` | Built on Ubuntu 22.04, installed with DNF in Fedora 45, CLI and visible GUI startup tested |
+| `office363-<version>-1-x86_64.pkg.tar.zst` | Repackaged with `makepkg` from the tested DEB executable, installed on Arch with `pacman`, CLI and visible GUI startup tested |
+| `SHA256SUMS` | Combined SHA-256 checksums for all four release packages |
 
-Download all four packages, the binary `PKGBUILD` and combined `SHA256SUMS` from [GitHub Releases](https://github.com/amarenyo/office363/releases). Release assets remain available after the temporary workflow artifacts expire (three days). The application is compiled once for all formats. The Arch package can be installed on Arch-based systems such as CachyOS:
+Download all four packages and `SHA256SUMS` from [GitHub Releases](https://github.com/amarenyo/office363/releases). The application is compiled once for all formats. On Arch/CachyOS:
 
 ```bash
 sudo pacman -U ./office363-*.pkg.tar.zst
 ```
 
-CachyOS uses the Arch package format; this workflow tests Arch Linux rather than a separate CachyOS installation. No AUR submission is performed. A separate source-build recipe is also available. To build the Arch package natively from a committed checkout, run `bash scripts/ci/prepare-arch.sh /tmp/office363-arch`, then run `makepkg -si` from that directory as a regular user with the listed build dependencies installed.
+A native Arch source-build recipe is also available in `packaging/arch/PKGBUILD.in`. To build the Arch package natively from a committed checkout, run `bash scripts/ci/prepare-arch.sh /tmp/office363-arch`, then run `makepkg -si` from that directory as a regular user.
 
-CI also checks that the executable does not directly require an OpenSSL ABI, and downloads the pinned OneNote dependencies over HTTPS into a temporary test prefix to verify certificate handling, hashes and safe replacement of runner symlinks.
+CI also verifies that the binary does not link against a distribution-specific OpenSSL ABI, and downloads the pinned OneNote dependencies over HTTPS into a temporary test prefix to verify certificate handling, hashes and safe replacement of runner symlinks.
 
-CI checks package installation and installer startup. It does not install Microsoft 365, sign in to a Microsoft account or validate Office document editing and synchronization. GUI smoke tests use software rendering and disable the WebKit sandbox only inside the disposable CI environment. Passing these checks is not a promise of universal distribution or Office compatibility.
+CI checks package installation and installer startup. It does not install Microsoft 365, sign in to a Microsoft account or validate Office document editing and synchronization. Passing these checks is not a promise of universal distribution or Office compatibility.
 
 ## Development
 
 | Path | Purpose |
 | --- | --- |
-| `src/` | TypeScript installer interface |
-| `src-tauri/src/` | Rust installer, CLI, runner and desktop integration |
-| `src-tauri/resources/` | Embedded, project-built compatibility DLLs |
+| `src/ui.rs` | Native `iced` end-user desktop interface |
+| `src/` | Rust installer, CLI, runner, ODT and desktop integration |
+| `resources/` | Embedded, project-built compatibility DLLs and MSI manifest helper |
+| `assets/icons/` | Application icons |
+| `packaging/` | Shared `.desktop` entry and Arch `PKGBUILD` templates |
+| `scripts/ci/` | Build, packaging, smoke-test and release scripts |
 | `shims/ole32/` | COM/WinRT, rendering, HTTP and LDAP compatibility |
 | `shims/inkobj/` | OneNote ink COM compatibility |
 | `shims/sppc/` | Licensing API compatibility shim |
 | `shims/tests/` | Targeted x64 Windows regression probes |
 | [HANDOFF.md](HANDOFF.md) | Maintainer notes, validation scope and known pitfalls |
 
-Rebuilding the shims requires an x64 MinGW compiler (`x86_64-w64-mingw32-gcc`). The existing Makefiles build the shim DLLs; the ink shim output must be copied into `src-tauri/resources/` after rebuilding it. Each regression probe documents its compilation command and required test environment in its source header.
+Rebuilding the shims requires an x64 MinGW compiler (`x86_64-w64-mingw32-gcc`). The existing Makefiles build `ole32.dll` and `sppc.dll` directly into `resources/`; copy `shims/inkobj/ms365ink.dll` into `resources/ms365ink.dll` after rebuilding it.
 
 Useful checks:
 
 ```bash
-npm run build
-cargo check --locked --manifest-path src-tauri/Cargo.toml
+cargo test --locked
+python3 scripts/version.py --check
+python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 git diff --check
 ```
 
@@ -189,4 +186,4 @@ git diff --check
 
 The project uses [LGPL-2.1](LICENSE). The `sppc` and `ole32` compatibility work is based in part on [Tombert/office365_flake](https://github.com/Tombert/office365_flake). See the shim sources and [shim license](shims/LICENSE.LGPL-2.1).
 
-Office363 also relies on the work of Wine, GE-Proton, umu-launcher and Winetricks. Their components retain their own licenses. Microsoft 365, ODT, WebView2, fonts and Microsoft runtime downloads retain Microsoft's applicable license terms.
+Office363 also relies on the work of Wine, GE-Proton, umu-launcher, Winetricks and iced. Their components retain their own licenses. Microsoft 365, ODT, WebView2, fonts and Microsoft runtime downloads retain Microsoft's applicable license terms.

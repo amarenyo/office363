@@ -1,5 +1,5 @@
 CC := x86_64-w64-mingw32-gcc
-OUT := ../../src-tauri/resources/ole32.dll
+OUT := ../../resources/ole32.dll
 
 all: $(OUT)
 

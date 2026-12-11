@@ -1,10 +1,10 @@
 # Office363 maintainer handoff
 
-Last updated: 2026-11-25.
+Last updated: 2026-12-11.
 
 ## Scope and workflow
 
-Office363 is an experimental Tauri v2 installer for original 64-bit Microsoft 365 on Linux through umu-launcher and GE-Proton. Maintain the GUI and CLI together. Use English for interface text, logs, documentation and new commit messages. Keep changes in small, reviewable commits. Use `gh` for GitHub operations; local working-tree checks and commits can use Git.
+Office363 is an experimental native Rust (`iced` + `tiny-skia`) installer for original 64-bit Microsoft 365 on Linux through umu-launcher and GE-Proton. Maintain the GUI and CLI together. Use English for interface text, logs, documentation and new commit messages. Keep changes in small, reviewable commits. Use `gh` for GitHub operations; local working-tree checks and commits can use Git.
 
 Only x64 Office is a supported target. Some Office packages contain x86 helper dependencies; copying those dependencies does not make 32-bit Office a supported installation mode.
 
@@ -16,34 +16,35 @@ Local machine paths, VM addresses, VM login details and account-specific SharePo
 
 ## Architecture
 
-- Frontend: `src/main.ts`, `src/styles.css`, `src/types.ts`.
-- Rust entry and Tauri commands: `src-tauri/src/lib.rs`.
-- CLI: `src-tauri/src/cli.rs`.
-- Managed runner downloads and child environment cleanup: `src-tauri/src/runner.rs`.
-- ODT configuration and extraction: `src-tauri/src/odt.rs`.
-- Installation, repair, registry and VFS fixes: `src-tauri/src/wine_installer.rs`.
-- Desktop launchers: `src-tauri/src/desktop.rs`.
-- Verified OneNote dependency downloads: `src-tauri/src/webservices.rs`.
-- Embedded shims: `src-tauri/resources/`; source and Makefiles: `shims/`.
+- Entry point and module wiring: `src/main.rs`, `src/lib.rs`, `src/events.rs`.
+- Native GUI (`iced 0.14`, `tiny-skia` software renderer): `src/ui.rs`.
+  - Default flow: Home page (`Quick Install` for Personal / Family `O365HomePremRetail`, plus `Advanced` button) -> Progress page (auto-creates shortcuts on completion) -> Done / Installed Apps page.
+  - Deeper configuration (edition, language, channel, app toggles, custom install folder, local ODT, Wine/repair tools) lives strictly inside the `Advanced` page.
+- CLI: `src/cli.rs` (defaults to `O365HomePremRetail`, accepts `--product O365BusinessRetail | O365ProPlusRetail`).
+- Managed runner downloads and child environment cleanup: `src/runner.rs`.
+- ODT configuration and extraction: `src/odt.rs`.
+- Installation, repair, registry and VFS fixes: `src/wine_installer.rs`.
+- Desktop launchers: `src/desktop.rs`.
+- Verified OneNote dependency downloads: `src/webservices.rs`.
+- Embedded shims and MSI registration helper: `resources/`; source and Makefiles: `shims/`.
+- Packaging templates and CI scripts: `packaging/`, `scripts/ci/`, `scripts/version.py`.
 
 The pinned runner is umu-launcher 1.4.4 with GE-Proton11-12-x86_64. Office is installed using ODT rather than a repackaged Office distribution. The installer currently retrieves the ODT download link from Microsoft's download page, which may change independently of this project.
 
 ## Build and validation
 
-`package.json` is the authoritative application version. Use `npm run version:set -- MAJOR.MINOR.PATCH` to update the generated Cargo/npm copies; `npm run version:check` rejects drift. Tauri reads the version from `../package.json`, the frontend imports it, and `office363 --version` uses the checked Cargo value. Stable three-part versions are supported. Do not change generated version copies independently.
+`Cargo.toml` is the authoritative application version. Use `python3 scripts/version.py MAJOR.MINOR.PATCH` to update `Cargo.toml` and `Cargo.lock` together; `python3 scripts/version.py --check` rejects drift. `office363 --version` reports the compiled `CARGO_PKG_VERSION`. Stable three-part versions are supported.
 
-Manual full package runs on main and matching version-tag runs publish a GitHub release after Ubuntu, Fedora and Arch checks pass. Publication uses `gh`, attaches all four formats, the binary Arch recipe and unified checksums, and creates the tag at the tested commit when needed. Existing releases/conflicting tags fail early; bump the version for the next release. Normal source pushes still run checks only. Run `npm run test:release` for version synchronization and release asset validation tests.
+Manual full package runs on main and matching version-tag runs publish a GitHub release after Ubuntu, Fedora and Arch checks pass. Publication uses `gh`, attaches the four standalone distro packages (AppImage, DEB, RPM, Arch `.pkg.tar.zst`) and unified `SHA256SUMS`, and creates the tag at the tested commit when needed. Existing releases and conflicting tags fail early; bump the version for the next release. Normal source pushes run checks and tests only.
 
 ```bash
-npm ci
-npm run build
-cargo check --locked --manifest-path src-tauri/Cargo.toml
-NO_STRIP=true npm run tauri build
+cargo test --locked
+cargo build --release --locked
+python3 scripts/version.py --check
+python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 ```
 
-Tauri requires Rust/Cargo and Linux GTK 3/WebKitGTK 4.1 development dependencies. The previous test environment used Fedora KDE. `NO_STRIP=true` avoids the AppImage stripping issue encountered with Fedora's ELF relocation format. Build products under `dist/`, `src-tauri/target/` and `dist-packages/` are excluded from Git.
-
-Rebuild `shims/ole32` and `shims/sppc` using their Makefiles. Rebuild `shims/inkobj` and copy its DLL to the matching file in `src-tauri/resources/`. Preserve LGPL notices and attribution when updating the shim sources.
+Rebuild `shims/ole32` and `shims/sppc` using their Makefiles (they write directly to `resources/`). Rebuild `shims/inkobj` and copy `shims/inkobj/ms365ink.dll` to `resources/ms365ink.dll`. Preserve LGPL notices and attribution when updating the shim sources.
 
 Regression probes in `shims/tests/` are x64 Windows programs. Run them with a compatible Wine runner and the intended shim installed. An already loaded DLL image can remain mapped after an atomic file replacement; use a fresh test process/prefix session when validating a replacement. Do not stop an active user's Wine server to refresh a test image.
 
@@ -107,11 +108,10 @@ Do not describe this as complete stability, full account compatibility or valida
 - Investigate the separate Click-to-Run service crash if it affects application behavior.
 - Verify minimize/restore rendering and keyboard layouts across desktop environments.
 - Validate Outlook workflows end to end.
-- A previous VM repair test completed the new DLL/registry stages but timed out during a separate missing-WebView2 installation. It is not evidence of a full repair end-to-end pass.
 - Rebuild packages after source or embedded shim changes; locally cached binaries may predate the current source.
 
 ## CI cost and packaging policy
 
-Full package builds are manual or version-tag only. Ordinary code pushes and pull requests run cached source checks; documentation-only changes skip CI. The Linux binary is compiled once and reused in the DEB, RPM, AppImage and Arch binary package. A native Arch source-build recipe remains available for manual use. Package artifacts expire after three days. Use `gh` for dispatching runs and all other GitHub operations.
+Full package builds are manual or version-tag only. Ordinary code pushes and pull requests run cached Rust and Python checks; documentation-only changes skip CI. The Linux binary is compiled once on Ubuntu 22.04 and reused in the DEB, RPM, AppImage and Arch binary package. A native Arch source-build recipe remains available for manual use. Package artifacts expire after three days. Use `gh` for dispatching runs and all other GitHub operations.
 
-The Fedora installation check exposed a real OpenSSL ABI mismatch; the downloader now uses rustls with system certificate roots. GUI smoke tests install software-rendering support and use X11 without portals in disposable containers. They still require a visible window owned by the exact process under test.
+The Fedora installation check exposed a real OpenSSL ABI mismatch; the downloader uses rustls with system certificate roots. The GUI uses `iced` with `tiny-skia` software rendering, so GUI smoke tests require neither WebKitGTK nor GPU drivers inside disposable containers while still verifying a visible window owned by the exact process under test.

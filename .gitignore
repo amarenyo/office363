@@ -1,6 +1,4 @@
-node_modules/
-dist/
-src-tauri/target/
+target/
 .DS_Store
 *.log
 dist-packages/
@@ -11,6 +9,4 @@ dist-packages/
 *.pdb
 *.dmp
 __pycache__/
-
-src-tauri/gen/
 shims/inkobj/ms365ink.dll

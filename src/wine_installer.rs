@@ -1,6 +1,6 @@
+use crate::events::{EventSink, InstallerEvent};
 use crate::odt::{build_configuration_xml, prepare_odt_setup, InstallConfig};
 use crate::runner::ensure_runner;
-use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::symlink;
@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
@@ -18,29 +17,15 @@ const INK_SHIM_BYTES: &[u8] = include_bytes!("../resources/ms365ink.dll");
 /// Registers Click-to-Run's products with Wine's Windows Installer (spell checking etc.).
 const MSI_REGISTER_PY: &str = include_str!("../resources/msi-register.py");
 
-pub struct InstallerState {
-    pub cancelled: Arc<AtomicBool>,
-    pub active_prefix: std::sync::Mutex<Option<String>>,
-}
-
-impl Default for InstallerState {
-    fn default() -> Self {
-        Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            active_prefix: std::sync::Mutex::new(None),
-        }
+pub fn request_cancel(cancelled: &Arc<AtomicBool>, active_prefix: Option<&str>) {
+    cancelled.store(true, Ordering::Relaxed);
+    if let Some(prefix) = active_prefix {
+        let runner = crate::runner::default_runner_paths();
+        let pfx = PathBuf::from(prefix).join("pfx");
+        let mut cmd = std::process::Command::new(runner.proton_dir.join("files/bin/wineserver"));
+        crate::runner::sanitize_child_env_std(&mut cmd);
+        let _ = cmd.arg("-k").env("WINEPREFIX", pfx).spawn();
     }
-}
-
-#[derive(Clone, Serialize)]
-struct LogEvent {
-    line: String,
-}
-
-#[derive(Clone, Serialize)]
-struct ProgressEvent {
-    step: String,
-    percent: u8,
 }
 
 fn append_install_log(line: &str) {
@@ -55,21 +40,21 @@ fn append_install_log(line: &str) {
     }
 }
 
-fn emit_log(app: Option<&AppHandle>, msg: impl Into<String>) {
+fn emit_log(sink: Option<&EventSink>, msg: impl Into<String>) {
     let line = msg.into();
     append_install_log(&line);
-    if let Some(a) = app {
-        let _ = a.emit("install-log", LogEvent { line });
+    if let Some(tx) = sink {
+        let _ = tx.send(InstallerEvent::Log(line));
     } else {
         println!("{}", line);
     }
 }
 
-fn emit_progress(app: Option<&AppHandle>, step: impl Into<String>, percent: u8) {
+fn emit_progress(sink: Option<&EventSink>, step: impl Into<String>, percent: u8) {
     let step = step.into();
     append_install_log(&format!("[{:>3}%] {}", percent, step));
-    if let Some(a) = app {
-        let _ = a.emit("install-progress", ProgressEvent { step, percent });
+    if let Some(tx) = sink {
+        let _ = tx.send(InstallerEvent::Progress { step, percent });
     } else {
         println!("[{:>3}%] {}", percent, step);
     }
@@ -167,7 +152,7 @@ fn copy_replacing_symlink(src: &Path, dst: &Path) -> std::io::Result<u64> {
     fs::copy(src, dst)
 }
 
-fn install_shims(app: Option<&AppHandle>, pfx: &Path, proton_ole32: &Path) -> Result<(), String> {
+fn install_shims(sink: Option<&EventSink>, pfx: &Path, proton_ole32: &Path) -> Result<(), String> {
     let sys32 = pfx.join("drive_c/windows/system32");
     fs::create_dir_all(&sys32).map_err(|e| format!("system32 directory error: {}", e))?;
 
@@ -182,11 +167,14 @@ fn install_shims(app: Option<&AppHandle>, pfx: &Path, proton_ole32: &Path) -> Re
     write_replacing_symlink(&sys32.join("ms365ink.dll"), INK_SHIM_BYTES)
         .map_err(|e| format!("ms365ink.dll write error: {}", e))?;
 
-    emit_log(app, ">>> 64-bit shims installed (sppc.dll, ole32.dll, ms365shim.dll, ms365ink.dll).");
+    emit_log(
+        sink,
+        ">>> 64-bit shims installed (sppc.dll, ole32.dll, ms365shim.dll, ms365ink.dll).",
+    );
     Ok(())
 }
 
-fn install_d2d1_fix(app: Option<&AppHandle>, pfx: &Path) -> bool {
+fn install_d2d1_fix(sink: Option<&EventSink>, pfx: &Path) -> bool {
     let candidates = [
         "/usr/lib64/wine-wow64/wine/x86_64-windows/d2d1.dll",
         "/usr/lib64/wine/x86_64-windows/d2d1.dll",
@@ -206,7 +194,7 @@ fn install_d2d1_fix(app: Option<&AppHandle>, pfx: &Path) -> bool {
     let dst = pfx.join("drive_c/windows/system32/d2d1.dll");
     if write_replacing_symlink(&dst, &data).is_ok() {
         emit_log(
-            app,
+            sink,
             format!(">>> d2d1.dll UI fix installed (from {}).", src.display()),
         );
         true
@@ -215,7 +203,7 @@ fn install_d2d1_fix(app: Option<&AppHandle>, pfx: &Path) -> bool {
     }
 }
 
-async fn install_selawik_fonts(app: Option<&AppHandle>, pfx: &Path, work_dir: &Path) {
+async fn install_selawik_fonts(sink: Option<&EventSink>, pfx: &Path, work_dir: &Path) {
     let fonts_dir = pfx.join("drive_c/windows/Fonts");
     if fonts_dir.join("selawk.ttf").exists() {
         return;
@@ -228,7 +216,7 @@ async fn install_selawik_fonts(app: Option<&AppHandle>, pfx: &Path, work_dir: &P
     let client = reqwest::Client::new();
     let Ok(resp) = client
         .get(url)
-        .header("User-Agent", "Office363/0.1")
+        .header("User-Agent", concat!("Office363/", env!("CARGO_PKG_VERSION")))
         .send()
         .await
     else {
@@ -268,17 +256,19 @@ async fn install_selawik_fonts(app: Option<&AppHandle>, pfx: &Path, work_dir: &P
                     .and_then(|e| e.to_str())
                     .map(|e| e.eq_ignore_ascii_case("ttf"))
                     .unwrap_or(false)
+                    && fs::copy(&p, fonts_dir.join(entry.file_name())).is_ok()
                 {
-                    if fs::copy(&p, fonts_dir.join(entry.file_name())).is_ok() {
-                        copied += 1;
-                    }
+                    copied += 1;
                 }
             }
         }
         if copied > 0 {
             emit_log(
-                app,
-                format!(">>> Microsoft Selawik fonts ({} TTFs) installed as a Segoe UI replacement.", copied),
+                sink,
+                format!(
+                    ">>> Microsoft Selawik fonts ({} TTFs) installed as a Segoe UI replacement.",
+                    copied
+                ),
             );
         }
     }
@@ -286,7 +276,7 @@ async fn install_selawik_fonts(app: Option<&AppHandle>, pfx: &Path, work_dir: &P
     let _ = fs::remove_dir_all(&extract_dir);
 }
 
-fn apply_post_install_fixes(app: Option<&AppHandle>, pfx: &Path) {
+fn apply_post_install_fixes(sink: Option<&EventSink>, pfx: &Path) {
     let drive_c = pfx.join("drive_c");
     let office16 = drive_c.join("Program Files/Microsoft Office/root/Office16");
     let c2r_dir = drive_c.join("Program Files/Common Files/Microsoft Shared/ClickToRun");
@@ -298,20 +288,35 @@ fn apply_post_install_fixes(app: Option<&AppHandle>, pfx: &Path) {
             let _ = copy_replacing_symlink(&src, &dst);
         }
     }
-    emit_log(app, ">>> AppvIsvSubsystems64.dll and C2R64.dll copied to Office16.");
+    emit_log(
+        sink,
+        ">>> AppvIsvSubsystems64.dll and C2R64.dll copied to Office16.",
+    );
 
     let vfs = drive_c.join("Program Files/Microsoft Office/root/vfs");
     if !vfs.exists() {
-        emit_log(app, ">>> Note: Office VFS directory not found; skipping VFS mirroring.");
+        emit_log(
+            sink,
+            ">>> Note: Office VFS directory not found; skipping VFS mirroring.",
+        );
         return;
     }
 
-    emit_log(app, ">>> Copying native VC++ runtime DLLs to system32 / syswow64...");
+    emit_log(
+        sink,
+        ">>> Copying native VC++ runtime DLLs to system32 / syswow64...",
+    );
     let sys64 = copy_dlls_overwrite(&vfs.join("System"), &drive_c.join("windows/system32"));
     let sys32 = copy_dlls_overwrite(&vfs.join("SystemX86"), &drive_c.join("windows/syswow64"));
-    emit_log(app, format!(">>> Copied {} x64 DLLs and {} x86 DLLs.", sys64, sys32));
+    emit_log(
+        sink,
+        format!(">>> Copied {} x64 DLLs and {} x86 DLLs.", sys64, sys32),
+    );
 
-    emit_log(app, ">>> Mirroring the Office App-V VFS layout with symbolic links...");
+    emit_log(
+        sink,
+        ">>> Mirroring the Office App-V VFS layout with symbolic links...",
+    );
     let mappings = [
         ("Common AppData", "ProgramData"),
         ("Fonts", "windows/Fonts"),
@@ -353,7 +358,7 @@ fn apply_post_install_fixes(app: Option<&AppHandle>, pfx: &Path) {
     if cmxp.exists() && fs::symlink_metadata(&cmxp_link).is_err() {
         let _ = symlink(&cmxp, &cmxp_link);
     }
-    emit_log(app, ">>> VFS mirroring and DLL linking complete.");
+    emit_log(sink, ">>> VFS mirroring and DLL linking complete.");
 }
 
 /// Office looks up its proofing tools (spell checker, thesaurus, hyphenation) and other optional
@@ -362,7 +367,7 @@ fn apply_post_install_fixes(app: Option<&AppHandle>, pfx: &Path) {
 /// "MISSING PROOFING TOOLS" and never underlines a typo. Generate the registration from
 /// Click-to-Run's manifests (root\\Integration\\C2RManifest.*.xml) and import it.
 async fn register_click_to_run_msi(
-    app: Option<&AppHandle>,
+    sink: Option<&EventSink>,
     cancelled: &Arc<AtomicBool>,
     umu_str: &str,
     envs: &[(&str, &str)],
@@ -371,7 +376,10 @@ async fn register_click_to_run_msi(
 ) {
     let script = work_dir.join("msi-register.py");
     if let Err(e) = fs::write(&script, MSI_REGISTER_PY) {
-        emit_log(app, format!(">>> Note: Windows Installer registration skipped ({})", e));
+        emit_log(
+            sink,
+            format!(">>> Note: Windows Installer registration skipped ({})", e),
+        );
         return;
     }
     let mut cmd = tokio::process::Command::new("python3");
@@ -380,18 +388,33 @@ async fn register_click_to_run_msi(
     let reg = match output {
         Ok(o) if o.status.success() => {
             let summary = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            emit_log(app, format!(">>> Windows Installer registration: {}", summary));
+            emit_log(
+                sink,
+                format!(">>> Windows Installer registration: {}", summary),
+            );
             if summary.contains("products=0") {
                 return;
             }
             o.stdout
         }
         Ok(o) => {
-            emit_log(app, format!(">>> Note: Windows Installer registration skipped: {}", String::from_utf8_lossy(&o.stderr).trim()));
+            emit_log(
+                sink,
+                format!(
+                    ">>> Note: Windows Installer registration skipped: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+            );
             return;
         }
         Err(e) => {
-            emit_log(app, format!(">>> Note: Windows Installer registration skipped (python3: {})", e));
+            emit_log(
+                sink,
+                format!(
+                    ">>> Note: Windows Installer registration skipped (python3: {})",
+                    e
+                ),
+            );
             return;
         }
     };
@@ -400,22 +423,26 @@ async fn register_click_to_run_msi(
         return;
     }
     let reg_str = reg_path.to_string_lossy().to_string();
-    let _ = run_streamed(app, cancelled, umu_str, &["regedit", "/S", &reg_str], envs, None).await;
+    let _ = run_streamed(
+        sink,
+        cancelled,
+        umu_str,
+        &["regedit", "/S", &reg_str],
+        envs,
+        None,
+    )
+    .await;
 }
 
 async fn kill_proton_wineserver(proton_dir: &Path, pfx: &Path) {
     let wineserver = proton_dir.join("files/bin/wineserver");
     let mut cmd = Command::new(&wineserver);
     crate::runner::sanitize_child_env_tokio(&mut cmd);
-    let _ = cmd
-        .arg("-k")
-        .env("WINEPREFIX", pfx)
-        .status()
-        .await;
+    let _ = cmd.arg("-k").env("WINEPREFIX", pfx).status().await;
 }
 
 async fn run_streamed(
-    app: Option<&AppHandle>,
+    sink: Option<&EventSink>,
     cancelled: &Arc<AtomicBool>,
     program: &str,
     args: &[&str],
@@ -447,22 +474,22 @@ async fn run_streamed(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let app_out = app.cloned();
+    let sink_out = sink.cloned();
     let out_task = tokio::spawn(async move {
         if let Some(s) = stdout {
             let mut lines = BufReader::new(s).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                emit_log(app_out.as_ref(), line);
+                emit_log(sink_out.as_ref(), line);
             }
         }
     });
 
-    let app_err = app.cloned();
+    let sink_err = sink.cloned();
     let err_task = tokio::spawn(async move {
         if let Some(s) = stderr {
             let mut lines = BufReader::new(s).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                emit_log(app_err.as_ref(), line);
+                emit_log(sink_err.as_ref(), line);
             }
         }
     });
@@ -470,34 +497,25 @@ async fn run_streamed(
     loop {
         if cancelled.load(Ordering::Relaxed) {
             let _ = child.kill().await;
+            out_task.abort();
+            err_task.abort();
             return Err("Installation canceled by the user.".to_string());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let _ = out_task.await;
-                let _ = err_task.await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), out_task).await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), err_task).await;
                 if status.success() {
                     return Ok(());
                 }
                 return Err(format!("{} exited with code: {:?}", program, status.code()));
             }
             Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
-            Err(e) => return Err(format!("Process error: {}", e)),
-        }
-    }
-}
-
-#[tauri::command]
-pub fn cancel_installation(state: State<'_, InstallerState>) {
-    state.cancelled.store(true, Ordering::Relaxed);
-    if let Ok(guard) = state.active_prefix.lock() {
-        if let Some(prefix) = guard.as_deref() {
-            let runner = crate::runner::default_runner_paths();
-            let pfx = PathBuf::from(prefix).join("pfx");
-            let _ = std::process::Command::new(runner.proton_dir.join("files/bin/wineserver"))
-                .arg("-k")
-                .env("WINEPREFIX", pfx)
-                .spawn();
+            Err(e) => {
+                out_task.abort();
+                err_task.abort();
+                return Err(format!("Process error: {}", e));
+            }
         }
     }
 }
@@ -519,7 +537,10 @@ fn detect_windows_klid() -> &'static str {
     if layout.is_empty() {
         if let Ok(content) = fs::read_to_string("/etc/vconsole.conf") {
             for line in content.lines() {
-                if let Some(val) = line.strip_prefix("XKBLAYOUT=").or_else(|| line.strip_prefix("KEYMAP=")) {
+                if let Some(val) = line
+                    .strip_prefix("XKBLAYOUT=")
+                    .or_else(|| line.strip_prefix("KEYMAP="))
+                {
                     layout = val.trim().trim_matches('"').to_ascii_lowercase();
                     break;
                 }
@@ -676,20 +697,33 @@ fn build_office_fixes_reg(product_id: &str, has_d2d1_fix: bool) -> String {
     )
 }
 
+fn check_cancelled(cancelled: &Arc<AtomicBool>) -> Result<(), String> {
+    if cancelled.load(Ordering::Relaxed) {
+        Err("Installation canceled by the user.".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 pub async fn run_repair(
-    app: Option<AppHandle>,
+    sink: Option<EventSink>,
+    cancelled: Arc<AtomicBool>,
     prefix_path: String,
     product_id: String,
 ) -> Result<String, String> {
-    let app_ref = app.as_ref();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let runner = ensure_runner(app_ref).await?;
+    let sink_ref = sink.as_ref();
+    check_cancelled(&cancelled)?;
+    let runner = ensure_runner(sink_ref, &cancelled).await?;
+    check_cancelled(&cancelled)?;
     let umu_str = runner.umu_run.to_string_lossy().to_string();
     let proton_str = runner.proton_dir.to_string_lossy().to_string();
     let compat_dir = PathBuf::from(&prefix_path);
     let pfx_dir = compat_dir.join("pfx");
     if !pfx_dir.exists() {
-        return Err(format!("Prefix not found: {}", pfx_dir.display()));
+        return Err(format!(
+            "No existing installation found at {}",
+            compat_dir.display()
+        ));
     }
     let work_dir = compat_dir.join("odt_work");
     let _ = fs::create_dir_all(&work_dir);
@@ -701,65 +735,75 @@ pub async fn run_repair(
         ("PROTON_VERB", "run"),
     ];
 
-    emit_progress(app_ref, "Updating shims, UI fixes and registry...", 25);
+    emit_progress(sink_ref, "Repairing installation...", 25);
     kill_proton_wineserver(&runner.proton_dir, &pfx_dir).await;
-    install_shims(app_ref, &pfx_dir, &runner.proton_ole32)?;
-    let has_d2d1_fix = install_d2d1_fix(app_ref, &pfx_dir);
-    install_selawik_fonts(app_ref, &pfx_dir, &work_dir).await;
-    apply_post_install_fixes(app_ref, &pfx_dir);
-    emit_log(app_ref, ">>> Installing verified 64-bit WWSAPI and XmlLite for OneNote/SharePoint...");
-    crate::webservices::install(&pfx_dir, &work_dir).await?;
+    check_cancelled(&cancelled)?;
+    install_shims(sink_ref, &pfx_dir, &runner.proton_ole32)?;
+    let has_d2d1_fix = install_d2d1_fix(sink_ref, &pfx_dir);
+    install_selawik_fonts(sink_ref, &pfx_dir, &work_dir).await;
+    check_cancelled(&cancelled)?;
+    apply_post_install_fixes(sink_ref, &pfx_dir);
+    emit_log(
+        sink_ref,
+        ">>> Installing verified 64-bit WWSAPI and XmlLite for OneNote/SharePoint...",
+    );
+    crate::webservices::install_with_cancel(&pfx_dir, &work_dir, &cancelled).await?;
+    check_cancelled(&cancelled)?;
 
     let reg_content = build_office_fixes_reg(&product_id, has_d2d1_fix);
     let reg_path = work_dir.join("office_fixes.reg");
     fs::write(&reg_path, reg_content).map_err(|e| format!("Registry file error: {}", e))?;
     let reg_str = reg_path.to_string_lossy().to_string();
-    run_streamed(app_ref, &cancelled, &umu_str, &["regedit", "/S", &reg_str], &envs, None).await?;
-    register_click_to_run_msi(app_ref, &cancelled, &umu_str, &envs, &compat_dir, &work_dir).await;
+    run_streamed(
+        sink_ref,
+        &cancelled,
+        &umu_str,
+        &["regedit", "/S", &reg_str],
+        &envs,
+        None,
+    )
+    .await?;
+    check_cancelled(&cancelled)?;
+    register_click_to_run_msi(sink_ref, &cancelled, &umu_str, &envs, &compat_dir, &work_dir).await;
+    check_cancelled(&cancelled)?;
 
     let webview2_dir = pfx_dir.join("drive_c/Program Files (x86)/Microsoft/EdgeWebView");
     if !webview2_dir.exists() {
-        emit_progress(app_ref, "Installing Microsoft Edge WebView2 for account sign-in...", 75);
-        emit_log(app_ref, ">>> Installing webview2 through umu-run winetricks (for Microsoft 365 sign-in)...");
-        let _ = run_streamed(app_ref, &cancelled, &umu_str, &["winetricks", "-q", "webview2"], &envs, None).await;
+        emit_progress(sink_ref, "Setting up account sign-in...", 75);
+        emit_log(
+            sink_ref,
+            ">>> Installing webview2 through umu-run winetricks (for Microsoft 365 sign-in)...",
+        );
+        let _ = run_streamed(
+            sink_ref,
+            &cancelled,
+            &umu_str,
+            &["winetricks", "-q", "webview2"],
+            &envs,
+            None,
+        )
+        .await;
+        check_cancelled(&cancelled)?;
     }
 
-    emit_progress(app_ref, "Update complete", 100);
-    Ok("Shims, fonts, OneNote fixes, WebView2 and registry updated successfully.".to_string())
-}
-
-#[tauri::command]
-pub async fn repair_installation(
-    app: AppHandle,
-    prefix_path: String,
-    product_id: String,
-) -> Result<String, String> {
-    run_repair(Some(app), prefix_path, product_id).await
-}
-
-#[tauri::command]
-pub async fn start_installation(
-    app: AppHandle,
-    state: State<'_, InstallerState>,
-    config: InstallConfig,
-) -> Result<String, String> {
-    state.cancelled.store(false, Ordering::Relaxed);
-    if let Ok(mut guard) = state.active_prefix.lock() {
-        *guard = Some(config.prefix_path.clone());
+    check_cancelled(&cancelled)?;
+    if sink.is_none() {
+        emit_progress(sink_ref, "Repair complete", 100);
     }
-    let cancelled = state.cancelled.clone();
-    run_installation(Some(app), cancelled, config).await
+    Ok("Repair complete.".to_string())
 }
 
 pub async fn run_installation(
-    app: Option<AppHandle>,
+    sink: Option<EventSink>,
     cancelled: Arc<AtomicBool>,
     config: InstallConfig,
 ) -> Result<String, String> {
-    let app_ref = app.as_ref();
+    let sink_ref = sink.as_ref();
+    check_cancelled(&cancelled)?;
 
-    emit_progress(app_ref, "Preparing umu-launcher and GE-Proton11-12...", 8);
-    let runner = ensure_runner(app_ref).await?;
+    emit_progress(sink_ref, "Preparing environment...", 8);
+    let runner = ensure_runner(sink_ref, &cancelled).await?;
+    check_cancelled(&cancelled)?;
     let umu_str = runner.umu_run.to_string_lossy().to_string();
     let proton_str = runner.proton_dir.to_string_lossy().to_string();
 
@@ -775,27 +819,52 @@ pub async fn run_installation(
         ("PROTON_USE_XALIA", "0"),
     ];
 
-    emit_progress(app_ref, "Preparing the Office Deployment Tool...", 18);
-    emit_log(app_ref, ">>> Downloading/extracting the Office Deployment Tool (ODT)...");
-    let setup_exe = prepare_odt_setup(&work_dir, config.custom_odt_path.as_deref()).await?;
-    emit_log(app_ref, format!(">>> ODT ready: {}", setup_exe.display()));
+    emit_progress(sink_ref, "Downloading Microsoft installer...", 18);
+    emit_log(
+        sink_ref,
+        ">>> Downloading/extracting the Office Deployment Tool (ODT)...",
+    );
+    let setup_exe =
+        prepare_odt_setup(&work_dir, config.custom_odt_path.as_deref(), &cancelled).await?;
+    check_cancelled(&cancelled)?;
+    emit_log(sink_ref, format!(">>> ODT ready: {}", setup_exe.display()));
 
     let xml_path = work_dir.join("configuration.xml");
     let xml_content = build_configuration_xml(&config);
     fs::write(&xml_path, &xml_content).map_err(|e| format!("XML write error: {}", e))?;
-    emit_log(app_ref, format!(">>> configuration.xml written: {}", xml_path.display()));
+    emit_log(
+        sink_ref,
+        format!(">>> configuration.xml written: {}", xml_path.display()),
+    );
 
-    emit_progress(app_ref, "Initializing the GE-Proton prefix...", 28);
-    emit_log(app_ref, format!(">>> Initializing the GE-Proton prefix at {}", compat_str));
-    run_streamed(app_ref, &cancelled, &umu_str, &["cmd", "/c", "echo", "READY"], &envs, None).await?;
+    emit_progress(sink_ref, "Setting up workspace...", 28);
+    emit_log(
+        sink_ref,
+        format!(">>> Initializing the GE-Proton prefix at {}", compat_str),
+    );
+    run_streamed(
+        sink_ref,
+        &cancelled,
+        &umu_str,
+        &["cmd", "/c", "echo", "READY"],
+        &envs,
+        None,
+    )
+    .await?;
+    check_cancelled(&cancelled)?;
 
-    emit_progress(app_ref, "Installing 64-bit Office shims and UI fixes...", 35);
-    install_shims(app_ref, &pfx_dir, &runner.proton_ole32)?;
-    let has_d2d1_fix = install_d2d1_fix(app_ref, &pfx_dir);
-    install_selawik_fonts(app_ref, &pfx_dir, &work_dir).await;
+    emit_progress(sink_ref, "Configuring system components...", 35);
+    install_shims(sink_ref, &pfx_dir, &runner.proton_ole32)?;
+    let has_d2d1_fix = install_d2d1_fix(sink_ref, &pfx_dir);
+    install_selawik_fonts(sink_ref, &pfx_dir, &work_dir).await;
+    check_cancelled(&cancelled)?;
 
-    emit_log(app_ref, ">>> Installing verified 64-bit WWSAPI and XmlLite for OneNote/SharePoint...");
-    crate::webservices::install(&pfx_dir, &work_dir).await?;
+    emit_log(
+        sink_ref,
+        ">>> Installing verified 64-bit WWSAPI and XmlLite for OneNote/SharePoint...",
+    );
+    crate::webservices::install_with_cancel(&pfx_dir, &work_dir, &cancelled).await?;
+    check_cancelled(&cancelled)?;
 
     let mut verbs = config.winetricks_verbs.clone();
     if !verbs.iter().any(|v| v.eq_ignore_ascii_case("msxml6")) {
@@ -804,29 +873,48 @@ pub async fn run_installation(
     if !verbs.iter().any(|v| v.eq_ignore_ascii_case("webview2")) {
         verbs.push("webview2".to_string());
     }
-    emit_progress(app_ref, "Installing Winetricks dependencies (msxml6, webview2)...", 45);
+    emit_progress(sink_ref, "Setting up sign-in components...", 45);
     emit_log(
-        app_ref,
+        sink_ref,
         format!(">>> Installing through umu-run winetricks: {}", verbs.join(" ")),
     );
     let mut wt_args = vec!["winetricks", "-q"];
     let verb_refs: Vec<&str> = verbs.iter().map(|s| s.as_str()).collect();
     wt_args.extend(verb_refs);
-    let _ = run_streamed(app_ref, &cancelled, &umu_str, &wt_args, &envs, None).await;
+    let _ = run_streamed(sink_ref, &cancelled, &umu_str, &wt_args, &envs, None).await;
+    check_cancelled(&cancelled)?;
 
     if config.apply_registry_fixes {
-        emit_progress(app_ref, "Applying Office registry tweaks and DLL overrides...", 60);
-        emit_log(app_ref, ">>> Applying Microsoft 365 identity, LicensingNext and shim registry keys...");
+        emit_progress(sink_ref, "Applying compatibility settings...", 60);
+        emit_log(
+            sink_ref,
+            ">>> Applying Microsoft 365 identity, LicensingNext and shim registry keys...",
+        );
         let reg_content = build_office_fixes_reg(&config.product_id, has_d2d1_fix);
         let reg_path = work_dir.join("office_fixes.reg");
         fs::write(&reg_path, reg_content).map_err(|e| format!("Registry file error: {}", e))?;
         let reg_str = reg_path.to_string_lossy().to_string();
-        run_streamed(app_ref, &cancelled, &umu_str, &["regedit", "/S", &reg_str], &envs, None).await?;
+        run_streamed(
+            sink_ref,
+            &cancelled,
+            &umu_str,
+            &["regedit", "/S", &reg_str],
+            &envs,
+            None,
+        )
+        .await?;
+        check_cancelled(&cancelled)?;
     }
 
-    emit_progress(app_ref, "Microsoft 365 setup is running (download and extraction)...", 70);
-    emit_log(app_ref, ">>> Starting the Office Deployment Tool through umu-run and GE-Proton11-12...");
-    emit_log(app_ref, ">>> Note: The download (~4.3 GB) runs through OfficeClickToRun in the background.");
+    emit_progress(sink_ref, "Installing Microsoft 365...", 70);
+    emit_log(
+        sink_ref,
+        ">>> Starting the Office Deployment Tool through umu-run and GE-Proton11-12...",
+    );
+    emit_log(
+        sink_ref,
+        ">>> Note: The download (~4.3 GB) runs through OfficeClickToRun in the background.",
+    );
 
     let setup_dir = setup_exe.parent().unwrap_or(&work_dir);
     if setup_dir != work_dir {
@@ -835,7 +923,7 @@ pub async fn run_installation(
 
     let monitor_stop = Arc::new(AtomicBool::new(false));
     let monitor_stop_bg = monitor_stop.clone();
-    let monitor_app = app.clone();
+    let monitor_sink = sink.clone();
     let office_dir = pfx_dir.join("drive_c/Program Files/Microsoft Office");
     let c2r_dir = pfx_dir.join("drive_c/Program Files/Common Files/Microsoft Shared/ClickToRun");
     let monitor_proton = runner.proton_dir.clone();
@@ -853,13 +941,18 @@ pub async fn run_installation(
             if mb != last_mb && mb > 0 {
                 last_mb = mb;
                 let pct = (70 + ((mb.min(4500) * 22) / 4500)) as u8;
+                let size_label = if mb >= 1024 {
+                    format!("{:.1} GB", mb as f64 / 1024.0)
+                } else {
+                    format!("{} MB", mb)
+                };
                 emit_progress(
-                    monitor_app.as_ref(),
-                    format!("Installing Microsoft 365 ({} MB)...", mb),
+                    monitor_sink.as_ref(),
+                    format!("Installing Microsoft 365 ({})...", size_label),
                     pct,
                 );
                 emit_log(
-                    monitor_app.as_ref(),
+                    monitor_sink.as_ref(),
                     format!(">>> Click-to-Run progress: {} MB installed", mb),
                 );
             }
@@ -870,7 +963,7 @@ pub async fn run_installation(
                 gone_ticks += 1;
                 if gone_ticks >= 3 {
                     emit_log(
-                        monitor_app.as_ref(),
+                        monitor_sink.as_ref(),
                         ">>> ODT setup.exe finished; stopping the Click-to-Run background service...",
                     );
                     kill_proton_wineserver(&monitor_proton, &monitor_pfx).await;
@@ -882,7 +975,7 @@ pub async fn run_installation(
 
     let setup_str = setup_exe.to_string_lossy().to_string();
     let setup_res = run_streamed(
-        app_ref,
+        sink_ref,
         &cancelled,
         &umu_str,
         &[&setup_str, "/configure", "configuration.xml"],
@@ -894,15 +987,20 @@ pub async fn run_installation(
     monitor_stop.store(true, Ordering::Relaxed);
     let _ = monitor_task.await;
     setup_res?;
+    check_cancelled(&cancelled)?;
 
-    emit_progress(app_ref, "Post-installation fixes (VFS mirroring, C2R and VC++ DLLs)...", 95);
+    emit_progress(sink_ref, "Finishing setup...", 95);
     kill_proton_wineserver(&runner.proton_dir, &pfx_dir).await;
-    apply_post_install_fixes(app_ref, &pfx_dir);
-    install_shims(app_ref, &pfx_dir, &runner.proton_ole32)?;
-    register_click_to_run_msi(app_ref, &cancelled, &umu_str, &envs, &compat_dir, &work_dir).await;
+    check_cancelled(&cancelled)?;
+    apply_post_install_fixes(sink_ref, &pfx_dir);
+    install_shims(sink_ref, &pfx_dir, &runner.proton_ole32)?;
+    register_click_to_run_msi(sink_ref, &cancelled, &umu_str, &envs, &compat_dir, &work_dir).await;
+    check_cancelled(&cancelled)?;
 
-    emit_progress(app_ref, "Installation complete", 100);
-    emit_log(app_ref, ">>> Done! Check desktop integration in the next step.");
+    if sink.is_none() {
+        emit_progress(sink_ref, "Installation complete", 100);
+    }
+    emit_log(sink_ref, ">>> Installation complete.");
     Ok("Installation complete".to_string())
 }
 
@@ -912,9 +1010,11 @@ mod tests {
 
     #[test]
     fn office_fixes_reg_contains_compatibility_fixes() {
-        let reg = build_office_fixes_reg("O365ProPlusRetail", true);
+        let reg = build_office_fixes_reg("O365HomePremRetail", true);
         // Proton's Times New Roman replacements for Segoe UI are deleted, not overwritten.
-        assert!(reg.contains("[HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]\r\n\"Segoe UI\"=-\r\n"));
+        assert!(reg.contains(
+            "[HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]\r\n\"Segoe UI\"=-\r\n"
+        ));
         assert!(reg.contains("\"Segoe UI Symbol\"=\"DejaVu Sans\"\r\n"));
         assert!(reg.contains("\"tabtip.exe\"=\"\"\r\n"));
         assert!(reg.contains("\"IsOneNoteSingleLineRibbonEnabled\"=dword:00000000"));
@@ -929,7 +1029,11 @@ mod tests {
                 "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\WindowsRuntime\\ActivatableClassId\\{}]\r\n\"DllPath\"=\"C:\\\\windows\\\\system32\\\\ms365shim.dll\"\r\n\"ActivationType\"=dword:00000000\r\n",
                 class
             );
-            assert!(reg.contains(&key), "missing activation registration for {}", class);
+            assert!(
+                reg.contains(&key),
+                "missing activation registration for {}",
+                class
+            );
         }
     }
 }

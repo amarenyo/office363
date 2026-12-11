@@ -24,7 +24,19 @@ fn verified(bytes: &[u8], sha256: &str) -> bool {
 }
 
 pub async fn install(pfx: &Path, work_dir: &Path) -> Result<(), String> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    install_with_cancel(pfx, work_dir, &never).await
+}
+
+pub async fn install_with_cancel(
+    pfx: &Path,
+    work_dir: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
     for &(name, version, sha256) in DLLS {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Installation canceled by the user.".to_string());
+        }
         install_dll(pfx, work_dir, name, version, sha256)
             .await
             .map_err(|e| format!("{name}.dll: {e}"))?;
@@ -51,7 +63,9 @@ async fn install_dll(
                 .timeout(Duration::from_secs(60))
                 .build()
                 .map_err(|e| format!("WWSAPI HTTP client: {e}"))?;
-            let url = format!("https://msdl.microsoft.com/download/symbols/{name}.dll/{version}/{name}.dll");
+            let url = format!(
+                "https://msdl.microsoft.com/download/symbols/{name}.dll/{version}/{name}.dll"
+            );
             let bytes = client
                 .get(url)
                 .send()
@@ -99,7 +113,8 @@ mod tests {
             .unwrap()
             .as_nanos();
         let temp = TestDirectory(std::env::temp_dir().join(format!(
-            "office363-https-test-{}-{nonce}", std::process::id()
+            "office363-https-test-{}-{nonce}",
+            std::process::id()
         )));
         let pfx = temp.0.join("pfx");
         let system32 = pfx.join("drive_c/windows/system32");
@@ -110,7 +125,11 @@ mod tests {
         fs::write(&runner_dll, b"shared runner must remain unchanged").unwrap();
         for &(name, _, _) in DLLS {
             symlink(&runner_dll, system32.join(format!("{name}.dll"))).unwrap();
-            fs::write(work.join(format!("{name}-x64.dll")), b"invalid cached download").unwrap();
+            fs::write(
+                work.join(format!("{name}-x64.dll")),
+                b"invalid cached download",
+            )
+            .unwrap();
         }
 
         install(&pfx, &work).await.unwrap();
@@ -119,7 +138,10 @@ mod tests {
             assert!(!target.is_symlink());
             assert!(verified(&fs::read(target).unwrap(), sha256));
         }
-        assert_eq!(fs::read(runner_dll).unwrap(), b"shared runner must remain unchanged");
+        assert_eq!(
+            fs::read(runner_dll).unwrap(),
+            b"shared runner must remain unchanged"
+        );
         // A valid installation must also work after the download cache is removed.
         fs::remove_dir_all(&work).unwrap();
         install(&pfx, &work).await.unwrap();

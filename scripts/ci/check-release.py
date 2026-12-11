@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
 """Fail before spending build minutes on an existing release or conflicting tag."""
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
+
+
+def read_version(root: Path) -> str:
+    spec = importlib.util.spec_from_file_location("version", root / "scripts/version.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.read_cargo_version(root)
 
 
 def optional_api(endpoint):
@@ -29,5 +37,11 @@ def check_release(repo, ref, sha, version):
 
 
 if __name__ == "__main__":
-    version = json.loads((Path(__file__).resolve().parents[2] / "package.json").read_text())["version"]
-    check_release(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"], os.environ["GITHUB_SHA"], version)
+    root = Path(__file__).resolve().parents[2]
+    version = read_version(root)
+    check_release(
+        os.environ["GITHUB_REPOSITORY"],
+        os.environ["GITHUB_REF"],
+        os.environ["GITHUB_SHA"],
+        version,
+    )

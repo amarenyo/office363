@@ -1,5 +1,7 @@
 use crate::desktop::{create_desktop_entries, scan_installed_apps};
-use crate::odt::InstallConfig;
+use crate::odt::{
+    InstallConfig, DEFAULT_CHANNEL, DEFAULT_EXCLUDED_APPS, DEFAULT_LANGUAGE, DEFAULT_PRODUCT_ID,
+};
 use crate::system_check::check_system;
 use crate::wine_installer::{run_installation, run_repair};
 use std::sync::atomic::AtomicBool;
@@ -7,22 +9,22 @@ use std::sync::Arc;
 
 fn print_help() {
     println!(
-        "Office363 — Microsoft 365 Linux Installer (CLI and GUI)
+        "Office363 - Microsoft 365 Linux Installer (CLI and GUI)
 
 Usage:
   office363                         Open the graphical installer (GUI)
-  office363 --version                Show the application version
-  office363 --check                  Check system dependencies
-  office363 --install [OPTIONS]      Install Microsoft 365 from the terminal
+  office363 --version               Show the application version
+  office363 --check                 Check system dependencies
+  office363 --install [OPTIONS]     Install Microsoft 365 from the terminal
   office363 --repair [--prefix PATH] Update shims, fonts, OneNote fixes and registry
-  office363 --create-launchers       Create .desktop launchers for installed applications
+  office363 --create-launchers      Create .desktop launchers for installed applications
 
 Options (where applicable):
   --prefix <PATH>          GE-Proton prefix (default: ~/.local/share/office363/proton_prefix)
   --odt <PATH>             Local setup.exe or officedeploymenttool.exe (optional)
   --lang <CODE>            Office language, e.g. en-US or de-DE (default: en-US)
-  --product <ID>           O365ProPlusRetail | O365BusinessRetail | O365HomePremRetail
-  --channel <CHANNEL>     Current | MonthlyEnterprise | SemiAnnual (default: Current)
+  --product <ID>           O365HomePremRetail (default) | O365BusinessRetail | O365ProPlusRetail
+  --channel <CHANNEL>      Current | MonthlyEnterprise | SemiAnnual (default: Current)
   --exclude <APPS>         Comma-separated exclusions (default: Access,Publisher,Teams,OneDrive,Groove)
   --allow-uninstall        Allow --exclude to remove apps that are currently installed
   -h, --help               Show this help"
@@ -57,16 +59,13 @@ pub fn maybe_run_cli() -> Option<i32> {
     let sys = check_system();
     let mut prefix = sys.default_prefix.clone();
     let mut custom_odt: Option<String> = None;
-    let mut lang = "en-US".to_string();
-    let mut product = "O365ProPlusRetail".to_string();
-    let mut channel = "Current".to_string();
-    let mut excluded = vec![
-        "Access".to_string(),
-        "Publisher".to_string(),
-        "Teams".to_string(),
-        "OneDrive".to_string(),
-        "Groove".to_string(),
-    ];
+    let mut lang = DEFAULT_LANGUAGE.to_string();
+    let mut product = DEFAULT_PRODUCT_ID.to_string();
+    let mut channel = DEFAULT_CHANNEL.to_string();
+    let mut excluded: Vec<String> = DEFAULT_EXCLUDED_APPS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
 
     let mut do_check = false;
     let mut do_install = false;
@@ -193,21 +192,30 @@ pub fn maybe_run_cli() -> Option<i32> {
                 return Some(1);
             }
         };
-        match rt.block_on(run_repair(None, prefix.clone(), product)) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        match rt.block_on(run_repair(None, cancelled, prefix.clone(), product)) {
             Ok(msg) => {
                 println!(">>> {}", msg);
                 match crate::desktop::update_matching_desktop_entries(prefix) {
                     Ok((updated, skipped)) if updated > 0 => {
                         println!(">>> {} desktop launchers updated.", updated);
                         if skipped > 0 {
-                            println!(">>> {} desktop launchers pointing to another prefix were left unchanged.", skipped);
+                            println!(
+                                ">>> {} desktop launchers pointing to another prefix were left unchanged.",
+                                skipped
+                            );
                         }
                     }
                     Ok((0, skipped)) if skipped > 0 => {
-                        println!(">>> {} existing desktop launchers point to another prefix and were left unchanged (use --create-launchers to repoint them).", skipped);
+                        println!(
+                            ">>> {} existing desktop launchers point to another prefix and were left unchanged (use --create-launchers to repoint them).",
+                            skipped
+                        );
                     }
                     Ok(_) => {
-                        println!(">>> No existing desktop launchers for this prefix (use --create-launchers to create them).");
+                        println!(
+                            ">>> No existing desktop launchers for this prefix (use --create-launchers to create them)."
+                        );
                     }
                     Err(e) => eprintln!(">>> Desktop launcher warning: {}", e),
                 }

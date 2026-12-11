@@ -1,0 +1,32 @@
+[package]
+name = "office363"
+version = "0.2.0"
+description = "Microsoft 365 Installer for Linux"
+authors = ["Office363"]
+edition = "2021"
+license = "LGPL-2.1-only"
+repository = "https://github.com/amarenyo/office363"
+
+[lib]
+name = "office363_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "office363"
+path = "src/main.rs"
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland", "crisp", "fira-sans"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls-native-roots"] }
+futures-util = "0.3"
+dirs = "5"
+sha2 = "0.10"
+png = "0.17"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "z"
+strip = true

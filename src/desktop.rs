@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DetectedApp {
     pub id: String,
     pub name: String,
@@ -47,7 +47,10 @@ const DXVK_OVERRIDES: &str = "d3d11=n;d3d10core=n;d3d9=n;dxgi=n;d3d12=n;d3d12cor
 fn app_env(prefix_path: &str, app_id: &str) -> Vec<(String, String)> {
     let runner = default_runner_paths();
     vec![
-        ("PROTONPATH".into(), runner.proton_dir.to_string_lossy().into_owned()),
+        (
+            "PROTONPATH".into(),
+            runner.proton_dir.to_string_lossy().into_owned(),
+        ),
         ("WINEPREFIX".into(), prefix_path.to_string()),
         ("PROTON_VERB".into(), "runinprefix".into()),
         ("WINEDLLOVERRIDES".into(), DXVK_OVERRIDES.into()),
@@ -63,7 +66,6 @@ fn desktop_dir() -> PathBuf {
         .join("applications")
 }
 
-#[tauri::command]
 pub fn scan_installed_apps(prefix_path: String) -> Vec<DetectedApp> {
     let prefix = PathBuf::from(&prefix_path);
     let roots = find_office_root(&prefix);
@@ -133,7 +135,6 @@ fn launcher_matches_prefix(desktop_content: &str, target_prefix: &str) -> bool {
     !existing.is_empty() && normalize_prefix_path(existing) == expected
 }
 
-#[tauri::command]
 pub fn create_desktop_entries(prefix_path: String) -> Result<usize, String> {
     let apps = scan_installed_apps(prefix_path.clone());
     let apps_dir = desktop_dir();
@@ -177,7 +178,6 @@ pub fn update_matching_desktop_entries(prefix_path: String) -> Result<(usize, us
     Ok((updated, skipped))
 }
 
-#[tauri::command]
 pub fn launch_wine_tool(prefix_path: String, tool: String) -> Result<(), String> {
     let runner = default_runner_paths();
 
@@ -235,7 +235,8 @@ mod tests {
         ));
         assert!(!launcher_matches_prefix(entry, "/tmp/test-prefix"));
 
-        let custom = "[Desktop Entry]\nType=Application\nExec=/usr/local/bin/my-office-wrapper word\n";
+        let custom =
+            "[Desktop Entry]\nType=Application\nExec=/usr/local/bin/my-office-wrapper word\n";
         assert!(!launcher_matches_prefix(
             custom,
             "/home/user/.local/share/office363/proton_prefix"

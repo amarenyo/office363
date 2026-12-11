@@ -2,25 +2,29 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 assets=$(realpath "${1:?Usage: publish-release.sh RELEASE_ASSET_DIRECTORY}")
-version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$root/package.json")
+version=$(python3 "$root/scripts/version.py" --check)
 python3 "$root/scripts/ci/check-release.py"
 (cd "$assets" && sha256sum --check SHA256SUMS)
 notes=$(mktemp)
 trap 'rm -f "$notes"' EXIT
 cat > "$notes" <<EOF
-## Linux x86-64 packages
+## Linux x86-64 downloads
 
-AppImage, DEB, RPM and Arch/CachyOS packages share version **${version}**.
-The Arch package is built from the same executable as the other formats.
-The binary PKGBUILD and SHA256SUMS are attached.
+Ready-to-use single-file packages for version **${version}** (no manual unpacking required):
 
-Installation, CLI version and visible installer startup were checked on Ubuntu 22.04, Fedora 45 and Arch Linux.
+- **Universal Linux (AppImage):** \`Office363_${version}_amd64.AppImage\`
+- **Debian / Ubuntu:** \`Office363_${version}_amd64.deb\`
+- **Fedora / RPM:** \`Office363-${version}-1.x86_64.rpm\`
+- **Arch / CachyOS:** \`office363-${version}-1-x86_64.pkg.tar.zst\`
+- **Checksums:** \`SHA256SUMS\`
+
+All four packages share the same verified native binary. Installation, CLI version and visible installer startup were tested on Ubuntu 22.04, Fedora 45 and Arch Linux.
 See the [successful package checks](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
 
-Office363 is experimental. These checks do not validate Microsoft 365 sign-in, document editing or OneNote synchronization.
+Office363 is experimental. Automated checks do not validate Microsoft 365 sign-in, document editing or OneNote synchronization.
 EOF
 options=()
-if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then
   options+=(--verify-tag)
 fi
 # gh stages the assets in a draft and publishes only after their uploads finish.

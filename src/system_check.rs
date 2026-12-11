@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::fs;
 use std::process::Command;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ToolStatus {
     pub name: String,
     pub installed: bool,
@@ -10,7 +10,7 @@ pub struct ToolStatus {
     pub required: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SystemCheckResult {
     pub distro: String,
     pub install_hint: String,
@@ -25,8 +25,17 @@ fn check_tool(cmd: &str, version_arg: &str, required: bool) -> ToolStatus {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let combined = if stdout.trim().is_empty() { stderr } else { stdout };
-            let first_line = combined.lines().next().unwrap_or("installed").trim().to_string();
+            let combined = if stdout.trim().is_empty() {
+                stderr
+            } else {
+                stdout
+            };
+            let first_line = combined
+                .lines()
+                .next()
+                .unwrap_or("installed")
+                .trim()
+                .to_string();
             ToolStatus {
                 name: cmd.to_string(),
                 installed: true,
@@ -63,7 +72,7 @@ fn detect_distro() -> (String, String) {
         "ubuntu" | "debian" | "linuxmint" | "pop" => {
             "sudo apt update && sudo apt install python3 cabextract tar curl winetricks".to_string()
         }
-        "arch" | "manjaro" | "endeavouros" => {
+        "arch" | "manjaro" | "endeavouros" | "cachyos" => {
             "sudo pacman -S python cabextract tar curl winetricks".to_string()
         }
         _ => "Install: python3, cabextract, tar, curl, winetricks".to_string(),
@@ -72,7 +81,6 @@ fn detect_distro() -> (String, String) {
     (name, hint)
 }
 
-#[tauri::command]
 pub fn check_system() -> SystemCheckResult {
     let (distro, install_hint) = detect_distro();
     let default_prefix = dirs::data_local_dir()

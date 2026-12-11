@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "src-tauri" / "resources" / "msi-register.py"
+SCRIPT = ROOT / "resources" / "msi-register.py"
 
 
 class MsiRegisterTests(unittest.TestCase):

@@ -1,8 +1,8 @@
+use crate::events::{EventSink, InstallerEvent};
 use futures_util::StreamExt;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter};
 use tokio::process::Command;
 
 const UMU_URL: &str =
@@ -18,15 +18,10 @@ pub struct RunnerPaths {
     pub proton_ole32: PathBuf,
 }
 
-#[derive(Clone, serde::Serialize)]
-struct LogEvent {
-    line: String,
-}
-
-fn emit_log(app: Option<&AppHandle>, msg: impl Into<String>) {
+fn emit_log(sink: Option<&EventSink>, msg: impl Into<String>) {
     let line = msg.into();
-    if let Some(a) = app {
-        let _ = a.emit("install-log", LogEvent { line });
+    if let Some(tx) = sink {
+        let _ = tx.send(InstallerEvent::Log(line));
     } else {
         println!("{}", line);
     }
@@ -81,16 +76,23 @@ pub fn default_runner_paths() -> RunnerPaths {
     }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 async fn download_file(
-    app: Option<&AppHandle>,
+    sink: Option<&EventSink>,
+    cancelled: &Arc<AtomicBool>,
     url: &str,
     dest: &Path,
     label: &str,
 ) -> Result<(), String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Installation canceled by the user.".to_string());
+    }
     let client = reqwest::Client::new();
     let resp = client
         .get(url)
-        .header("User-Agent", "Office363/0.1")
+        .header("User-Agent", concat!("Office363/", env!("CARGO_PKG_VERSION")))
         .send()
         .await
         .map_err(|e| format!("Download of {} failed: {}", label, e))?;
@@ -106,41 +108,68 @@ async fn download_file(
     let mut stream = resp.bytes_stream();
 
     while let Some(chunk) = stream.next().await {
+        if cancelled.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err("Installation canceled by the user.".to_string());
+        }
         let data = chunk.map_err(|e| format!("Stream error: {}", e))?;
-        file.write_all(&data).map_err(|e| format!("Write error: {}", e))?;
+        file.write_all(&data)
+            .map_err(|e| format!("Write error: {}", e))?;
         downloaded += data.len() as u64;
         let mb = downloaded / (1024 * 1024);
         if mb >= last_logged_mb + 25 {
             last_logged_mb = mb;
             if total > 0 {
                 emit_log(
-                    app,
-                    format!(">>> {} Download: {} / {} MB", label, mb, total / (1024 * 1024)),
+                    sink,
+                    format!(
+                        ">>> {} Download: {} / {} MB",
+                        label,
+                        mb,
+                        total / (1024 * 1024)
+                    ),
                 );
             } else {
-                emit_log(app, format!(">>> {} Download: {} MB", label, mb));
+                emit_log(sink, format!(">>> {} Download: {} MB", label, mb));
             }
         }
     }
     Ok(())
 }
 
-pub async fn ensure_runner(app: Option<&AppHandle>) -> Result<RunnerPaths, String> {
+pub async fn ensure_runner(
+    sink: Option<&EventSink>,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<RunnerPaths, String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Installation canceled by the user.".to_string());
+    }
     let base = runner_base_dir();
     fs::create_dir_all(&base).map_err(|e| format!("Runner directory error: {}", e))?;
     let paths = default_runner_paths();
 
     if !paths.umu_run.exists() {
-        emit_log(app, ">>> Downloading umu-launcher 1.4.4 (zipapp)...");
+        emit_log(sink, ">>> Downloading umu-launcher 1.4.4 (zipapp)...");
         let tar_path = base.join("umu-launcher.tar");
         let umu_dir = base.join("umu");
         fs::create_dir_all(&umu_dir).map_err(|e| format!("umu directory error: {}", e))?;
-        download_file(app, UMU_URL, &tar_path, "umu-launcher").await?;
+        download_file(sink, cancelled, UMU_URL, &tar_path, "umu-launcher").await?;
+
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&tar_path);
+            return Err("Installation canceled by the user.".to_string());
+        }
 
         let mut tar_cmd = Command::new("tar");
         sanitize_child_env_tokio(&mut tar_cmd);
         let status = tar_cmd
-            .args(["-xf", &tar_path.to_string_lossy(), "-C", &umu_dir.to_string_lossy()])
+            .args([
+                "-xf",
+                &tar_path.to_string_lossy(),
+                "-C",
+                &umu_dir.to_string_lossy(),
+            ])
             .status()
             .await
             .map_err(|e| format!("tar error: {}", e))?;
@@ -148,21 +177,35 @@ pub async fn ensure_runner(app: Option<&AppHandle>) -> Result<RunnerPaths, Strin
         if !status.success() || !paths.umu_run.exists() {
             return Err("Could not extract umu-launcher.".to_string());
         }
-        emit_log(app, ">>> umu-launcher ready.");
+        emit_log(sink, ">>> umu-launcher ready.");
     } else {
-        emit_log(app, ">>> umu-launcher already available.");
+        emit_log(sink, ">>> umu-launcher already available.");
+    }
+
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Installation canceled by the user.".to_string());
     }
 
     if !paths.proton_ole32.exists() {
-        emit_log(app, format!(">>> Downloading {} (~450 MB)...", GE_PROTON_TAG));
+        emit_log(sink, format!(">>> Downloading {} (~450 MB)...", GE_PROTON_TAG));
         let tgz_path = base.join(format!("{}.tar.gz", GE_PROTON_TAG));
-        download_file(app, GE_PROTON_URL, &tgz_path, GE_PROTON_TAG).await?;
+        download_file(sink, cancelled, GE_PROTON_URL, &tgz_path, GE_PROTON_TAG).await?;
 
-        emit_log(app, format!(">>> Extracting {}...", GE_PROTON_TAG));
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&tgz_path);
+            return Err("Installation canceled by the user.".to_string());
+        }
+
+        emit_log(sink, format!(">>> Extracting {}...", GE_PROTON_TAG));
         let mut tar_cmd = Command::new("tar");
         sanitize_child_env_tokio(&mut tar_cmd);
         let status = tar_cmd
-            .args(["-xzf", &tgz_path.to_string_lossy(), "-C", &base.to_string_lossy()])
+            .args([
+                "-xzf",
+                &tgz_path.to_string_lossy(),
+                "-C",
+                &base.to_string_lossy(),
+            ])
             .status()
             .await
             .map_err(|e| format!("tar error: {}", e))?;
@@ -170,9 +213,9 @@ pub async fn ensure_runner(app: Option<&AppHandle>) -> Result<RunnerPaths, Strin
         if !status.success() || !paths.proton_ole32.exists() {
             return Err(format!("Could not extract {}.", GE_PROTON_TAG));
         }
-        emit_log(app, format!(">>> {} ready.", GE_PROTON_TAG));
+        emit_log(sink, format!(">>> {} ready.", GE_PROTON_TAG));
     } else {
-        emit_log(app, format!(">>> {} already available.", GE_PROTON_TAG));
+        emit_log(sink, format!(">>> {} already available.", GE_PROTON_TAG));
     }
 
     Ok(paths)

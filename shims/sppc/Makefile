@@ -1,5 +1,5 @@
 CC := x86_64-w64-mingw32-gcc
-OUT := ../../src-tauri/resources/sppc.dll
+OUT := ../../resources/sppc.dll
 
 all: $(OUT)
 
